@@ -183,7 +183,7 @@ def main() -> int:
     subprocess.run(gcc_cmd, check=True)
 
     script_arg = (
-        f'{CLI_SCRIPT} --query "{QUERIES_JSON}" '
+        f'{CLI_SCRIPT} --mode intra --query "{QUERIES_JSON}" '
         f'--out "{out_json}" --markdown "{out_md}"'
     )
     idat_cmd = [

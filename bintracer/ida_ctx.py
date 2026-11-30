@@ -214,3 +214,50 @@ class DecompileCache:
             ):
                 return None
         return self.resolve_callee(target)
+
+    def get_callers(self, func_ea: int) -> List[Tuple[int, int]]:
+        """Return sorted unique `(caller_func_ea, call_insn_ea)` pairs."""
+        return compat.get_code_callers(func_ea)
+
+    def get_global_ref_funcs(self, global_ea: int) -> List[Tuple[int, bool]]:
+        """Return `(func_ea, is_likely_write)` referencing `global_ea`."""
+        return compat.get_data_xref_funcs(global_ea)
+
+    @staticmethod
+    def get_pseudocode_window(
+        cf: CachedFunction,
+        center_line: Optional[int],
+        radius: int = 15,
+        max_lines: int = 45,
+    ) -> str:
+        """Format a compact numbered pseudocode snippet around 1-based `center_line`."""
+        lines = cf.pseudocode_lines
+        if not lines:
+            return ""
+        total = len(lines)
+        if center_line is None or center_line < 1:
+            start = 0
+            end = min(total, max_lines)
+        else:
+            idx0 = min(total - 1, max(0, center_line - 1))
+            start = max(0, idx0 - radius)
+            end = min(total, idx0 + radius + 1)
+            if end - start > max_lines:
+                end = start + max_lines
+        return "\n".join(
+            f"{i + 1:4d}: {lines[i]}" for i in range(start, end)
+        )
+
+    def get_func_summary_pseudocode(
+        self, func_ea: int, max_lines: int = 60
+    ) -> str:
+        """Safely decompile `func_ea` and return numbered pseudocode lines."""
+        if not IN_IDA or func_ea is None or func_ea == BADADDR:
+            return ""
+        try:
+            cf = self.get(func_ea)
+        except Exception:
+            return ""
+        return self.get_pseudocode_window(
+            cf, center_line=1, radius=max_lines, max_lines=max_lines
+        )

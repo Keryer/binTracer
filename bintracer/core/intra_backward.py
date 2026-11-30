@@ -32,6 +32,7 @@ from bintracer.model.graph import (
     Provenance,
     TerminationReason,
     TraceGraph,
+    TraceNode,
 )
 
 
@@ -175,65 +176,138 @@ class IntraBackwardTracer:
         graph = TraceGraph(query=dict(query))
         if not anchors:
             return graph
+        self.trace_into_graph(anchors=anchors, graph=graph)
+        return graph
 
+    def trace_into_graph(
+        self,
+        anchors: List[AnchorPoint],
+        graph: TraceGraph,
+        parent_node_id: Optional[str] = None,
+        parent_relation: EdgeRelation = EdgeRelation.DATA_DEP,
+        parent_provenance: Provenance = Provenance.STATIC_EXACT,
+        parent_confidence: float = 1.0,
+        parent_guards: Optional[List[GuardCondition]] = None,
+        node_budget: Optional[int] = None,
+    ) -> List[TraceNode]:
+        """Trace `anchors` intra-procedurally and stitch results into `graph`.
+
+        Returns the list of newly emitted boundary/leaf `TraceNode`s.
+        """
+        compat.require_ida()
+        if not anchors:
+            return []
+
+        existing_ids: Set[str] = set(graph.nodes.keys())
         cf = anchors[0].cached_func
         alias = AliasIndex(cf)
         block_insns = self._index_blocks(cf.mba)
 
-        if len(anchors) == 1:
-            anchor = anchors[0]
-            root_node = graph.add_node(
-                kind=NodeKind.ANCHOR,
-                func_ea=cf.func_ea,
-                func_name=cf.func_name,
-                insn_ea=anchor.insn_ea,
-                pseudocode_line=anchor.pseudocode_line,
-                pseudocode=anchor.pseudocode,
-                micro_op=_safe_dstr(anchor.top_insn, "anchor"),
-                location=anchor.location_desc,
-                metadata=anchor.metadata or {},
-            )
-            worklist = self._seed_from_anchor(
-                anchor, root_node.node_id, cf, alias, block_insns, graph
-            )
-        else:
-            # Multiple anchor points (e.g., multiple return sites) share a synthetic root.
-            root_node = graph.add_node(
-                kind=NodeKind.ANCHOR,
-                func_ea=cf.func_ea,
-                func_name=cf.func_name,
-                insn_ea=cf.func_ea,
-                pseudocode_line=None,
-                pseudocode="",
-                micro_op="multi_anchor",
-                location=anchors[0].location_desc,
-                metadata={"anchor_count": len(anchors)},
-            )
-            worklist = []
-            for idx, anchor in enumerate(anchors):
-                sub_node = graph.add_node(
-                    kind=NodeKind.ASSIGN,
+        max_total_nodes = (
+            node_budget if node_budget is not None else self.config.max_nodes
+        )
+        start_node_count = len(graph.nodes)
+
+        worklist: List[_WorkItem] = []
+        if parent_node_id is None:
+            if len(anchors) == 1:
+                anchor = anchors[0]
+                root_node = graph.add_node(
+                    kind=NodeKind.ANCHOR,
                     func_ea=cf.func_ea,
                     func_name=cf.func_name,
                     insn_ea=anchor.insn_ea,
                     pseudocode_line=anchor.pseudocode_line,
                     pseudocode=anchor.pseudocode,
-                    micro_op=_safe_dstr(anchor.top_insn),
-                    location=f"{anchor.location_desc}#{idx}",
+                    micro_op=_safe_dstr(anchor.top_insn, "anchor"),
+                    location=anchor.location_desc,
+                    metadata=anchor.metadata or {},
                 )
-                graph.add_edge(sub_node.node_id, root_node.node_id, EdgeRelation.DATA_DEP)
-                worklist.extend(
-                    self._seed_from_anchor(
-                        anchor, sub_node.node_id, cf, alias, block_insns, graph
+                worklist = self._seed_from_anchor(
+                    anchor, root_node.node_id, cf, alias, block_insns, graph
+                )
+            else:
+                root_node = graph.add_node(
+                    kind=NodeKind.ANCHOR,
+                    func_ea=cf.func_ea,
+                    func_name=cf.func_name,
+                    insn_ea=cf.func_ea,
+                    pseudocode_line=None,
+                    pseudocode="",
+                    micro_op="multi_anchor",
+                    location=anchors[0].location_desc,
+                    metadata={"anchor_count": len(anchors)},
+                )
+                for idx, anchor in enumerate(anchors):
+                    sub_node = graph.add_node(
+                        kind=NodeKind.ASSIGN,
+                        func_ea=cf.func_ea,
+                        func_name=cf.func_name,
+                        insn_ea=anchor.insn_ea,
+                        pseudocode_line=anchor.pseudocode_line,
+                        pseudocode=anchor.pseudocode,
+                        micro_op=_safe_dstr(anchor.top_insn),
+                        location=f"{anchor.location_desc}#{idx}",
                     )
+                    graph.add_edge(
+                        sub_node.node_id, root_node.node_id, EdgeRelation.DATA_DEP
+                    )
+                    worklist.extend(
+                        self._seed_from_anchor(
+                            anchor, sub_node.node_id, cf, alias, block_insns, graph
+                        )
+                    )
+        else:
+            if len(anchors) == 1:
+                worklist = self._seed_from_anchor(
+                    anchors[0],
+                    parent_node_id,
+                    cf,
+                    alias,
+                    block_insns,
+                    graph,
+                    seed_relation=parent_relation,
+                    seed_guards=parent_guards or [],
                 )
+            else:
+                for idx, anchor in enumerate(anchors):
+                    sub_node = graph.add_node(
+                        kind=NodeKind.ASSIGN,
+                        func_ea=cf.func_ea,
+                        func_name=cf.func_name,
+                        insn_ea=anchor.insn_ea,
+                        pseudocode_line=anchor.pseudocode_line,
+                        pseudocode=anchor.pseudocode,
+                        micro_op=_safe_dstr(anchor.top_insn),
+                        location=f"{anchor.location_desc}#{idx}",
+                    )
+                    graph.add_edge(
+                        sub_node.node_id,
+                        parent_node_id,
+                        parent_relation,
+                        provenance=parent_provenance,
+                        confidence=parent_confidence,
+                        guards=parent_guards,
+                    )
+                    worklist.extend(
+                        self._seed_from_anchor(
+                            anchor, sub_node.node_id, cf, alias, block_insns, graph
+                        )
+                    )
 
         visited: Set[Tuple[int, int, str]] = set()
         steps = 0
         truncated = False
 
+        def _budget_exceeded() -> bool:
+            return (
+                len(graph.nodes) >= max_total_nodes
+                or (len(graph.nodes) - start_node_count) >= self.config.max_nodes
+                or steps >= self.config.max_steps
+            )
+
         while worklist:
-            if len(graph.nodes) >= self.config.max_nodes or steps >= self.config.max_steps:
+            if _budget_exceeded():
                 truncated = True
                 break
             item = worklist.pop(0)
@@ -273,7 +347,7 @@ class IntraBackwardTracer:
             cur_guards = list(item.guards)
 
             while idx >= 0 and cur_target is not None:
-                if len(graph.nodes) >= self.config.max_nodes or steps >= self.config.max_steps:
+                if _budget_exceeded():
                     truncated = True
                     break
                 steps += 1
@@ -317,16 +391,22 @@ class IntraBackwardTracer:
 
         if truncated:
             graph.warnings.append(
-                f"Trace truncated at steps={steps}, nodes={len(graph.nodes)}"
+                f"Trace truncated in {cf.func_name} at steps={steps}, nodes={len(graph.nodes)}"
             )
-        graph.stats = {
-            "steps": steps,
-            "node_count": len(graph.nodes),
-            "edge_count": len(graph.edges),
-            "truncated": truncated,
-            "ida_version": ".".join(str(x) for x in compat.get_ida_version()),
-        }
-        return graph
+        if parent_node_id is None:
+            graph.stats = {
+                "steps": steps,
+                "node_count": len(graph.nodes),
+                "edge_count": len(graph.edges),
+                "truncated": truncated,
+                "ida_version": ".".join(str(x) for x in compat.get_ida_version()),
+            }
+
+        return [
+            node
+            for nid, node in graph.nodes.items()
+            if nid not in existing_ids and node.termination_reason is not None
+        ]
 
     @staticmethod
     def _index_blocks(mba: Any) -> Dict[int, List[Any]]:
@@ -375,10 +455,13 @@ class IntraBackwardTracer:
         alias: AliasIndex,
         block_insns: Dict[int, List[Any]],
         graph: TraceGraph,
+        seed_relation: Optional[EdgeRelation] = None,
+        seed_guards: Optional[List[GuardCondition]] = None,
     ) -> List[_WorkItem]:
         bserial = int(anchor.blk.serial)
         top_idx = self._find_insn_idx(block_insns, bserial, anchor.top_insn)
         prev_idx = top_idx - 1
+        guards = list(seed_guards) if seed_guards else []
 
         if anchor.initial_target is not None:
             start_idx = prev_idx if anchor.step_before_top else top_idx
@@ -388,7 +471,8 @@ class IntraBackwardTracer:
                     insn_idx=start_idx,
                     target=anchor.initial_target,
                     downstream_id=root_id,
-                    relation=EdgeRelation.DATA_DEP,
+                    relation=seed_relation or EdgeRelation.DATA_DEP,
+                    guards=guards,
                 )
             ]
 
@@ -403,8 +487,8 @@ class IntraBackwardTracer:
                 mop=anchor.initial_mop,
                 prev_idx=prev_idx,
                 downstream_id=root_id,
-                relation=EdgeRelation.CALL_ARG,
-                guards=[],
+                relation=seed_relation or EdgeRelation.CALL_ARG,
+                guards=guards,
                 worklist=work,
                 graph=graph,
                 allow_addrof_deref=True,
@@ -1397,6 +1481,8 @@ class IntraBackwardTracer:
         meta: Dict[str, Any] = {
             "callee": rname,
             "callee_ea": hex(rea) if rea is not None else None,
+            "call_ea": hex(iea) if iea is not None else None,
+            "call_kind": "ret",
             "args": [_safe_dstr(a) for a in args],
         }
 
@@ -1552,10 +1638,24 @@ class IntraBackwardTracer:
         rea, rname, is_ext, is_icall_unres, summary = self._resolve_call_semantics(
             call_insn, bserial, alias
         )
+        out_offset: Optional[int] = 0
+        out_size = int(getattr(target, "size", 0) or 0)
+        if isinstance(target, MemPathTarget):
+            out_offset = target.offset
+            out_size = target.size
+        elif isinstance(target, MlistTarget):
+            first_addr = alias.resolve_pointer_mop(bserial, args[matched_args[0][0]])
+            if first_addr is not None and first_addr.is_addr_of_local:
+                out_offset = target.lvar_off - first_addr.lvar_off
         meta: Dict[str, Any] = {
             "callee": rname,
             "callee_ea": hex(rea) if rea is not None else None,
+            "call_ea": hex(iea) if iea is not None else None,
+            "call_kind": "outparam",
             "matched_args": [m[0] for m in matched_args],
+            "out_offset": out_offset,
+            "out_size": out_size,
+            "args": [_safe_dstr(a) for a in args],
         }
 
         if summary is not None:
@@ -1885,6 +1985,18 @@ class IntraBackwardTracer:
             isinstance(target, MemPathTarget)
             and target.base.kind == BaseKind.GLOBAL
         ):
+            if isinstance(target, GlobalTarget):
+                gea = target.ea
+                gsize = target.size
+                gname = target.name or target.describe()
+            else:
+                gea = (
+                    int(target.base.ident) + (target.offset or 0)
+                    if isinstance(target.base.ident, int)
+                    else None
+                )
+                gsize = target.size
+                gname = target.base.name or target.describe()
             leaf = graph.add_node(
                 kind=NodeKind.GLOBAL_READ,
                 func_ea=cf.func_ea,
@@ -1895,12 +2007,21 @@ class IntraBackwardTracer:
                 micro_op="entry",
                 location=target.describe(),
                 termination_reason=TerminationReason.GLOBAL_ENTRY,
+                metadata={
+                    "global_ea": hex(gea) if gea is not None else None,
+                    "global_size": gsize,
+                    "global_name": gname,
+                },
             )
             graph.add_edge(leaf.node_id, downstream_id, relation, guards=guards)
             return
 
         param_idx: Optional[int] = None
         param_name = ""
+        is_mem_deref = False
+        field_offset: Optional[int] = None
+        field_size = 0
+        field_name = ""
         if isinstance(target, MlistTarget) and target.lvar_idx is not None:
             if 0 <= target.lvar_idx < len(cf.lvars):
                 lv = cf.lvars[target.lvar_idx]
@@ -1916,6 +2037,10 @@ class IntraBackwardTracer:
             if 0 <= idx < len(cf.lvars) and cf.lvars[idx].is_arg_var():
                 param_idx = idx
                 param_name = str(cf.lvars[idx].name or f"a{idx}")
+                is_mem_deref = True
+                field_offset = target.offset
+                field_size = target.size
+                field_name = target.field_name
 
         if param_idx is not None:
             # Compute ordinal argument index among arg lvars.
@@ -1934,7 +2059,14 @@ class IntraBackwardTracer:
                 micro_op="param",
                 location=target.describe(),
                 termination_reason=TerminationReason.PARAM,
-                metadata={"arg_idx": arg_ord, "param_name": param_name},
+                metadata={
+                    "arg_idx": arg_ord,
+                    "param_name": param_name,
+                    "is_mem_deref": is_mem_deref,
+                    "field_offset": field_offset,
+                    "field_size": field_size,
+                    "field_name": field_name,
+                },
             )
             graph.add_edge(leaf.node_id, downstream_id, relation, guards=guards)
             return

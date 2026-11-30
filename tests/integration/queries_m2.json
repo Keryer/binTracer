@@ -1,0 +1,54 @@
+{
+  "queries": [
+    {
+      "id": "case_caller_chain",
+      "kind": "call_arg",
+      "func": "leaf_sink_fn",
+      "callee": "sink_consume_m2",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_callee_return",
+      "kind": "call_arg",
+      "func": "case_callee_return",
+      "callee": "sink_consume_m2",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_callee_outparam",
+      "kind": "call_arg",
+      "func": "case_callee_outparam",
+      "callee": "sink_consume_m2",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_struct_ptr_cross_func",
+      "kind": "call_arg",
+      "func": "case_struct_ptr_cross_func",
+      "callee": "sink_consume_m2",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_global_cross_func",
+      "kind": "call_arg",
+      "func": "case_global_cross_func",
+      "callee": "sink_consume_m2",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_recursive_callee",
+      "kind": "call_arg",
+      "func": "case_recursive_callee",
+      "callee": "sink_consume_m2",
+      "arg_idx": 0,
+      "expand_callers": false
+    },
+    {
+      "id": "case_icall_with_oracle",
+      "kind": "call_arg",
+      "func": "case_icall_with_oracle",
+      "callee": "sink_consume_m2",
+      "arg_idx": 0
+    }
+  ]
+}

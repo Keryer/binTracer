@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 try:
     import ida_auto
@@ -246,3 +246,103 @@ def resolve_func_ea(name_or_ea: Union[int, str]) -> Optional[int]:
     if func is not None:
         return int(func.start_ea)
     return None
+
+
+def is_valid_func_ea(ea: int) -> bool:
+    """Return True if `ea` belongs to a valid function in the current IDB."""
+    if not IN_IDA or ea is None or ea == BADADDR:
+        return False
+    try:
+        return ida_funcs.get_func(int(ea)) is not None
+    except Exception:
+        return False
+
+
+def get_code_callers(
+    func_ea: int, max_thunk_hops: int = 3
+) -> List[Tuple[int, int]]:
+    """Return sorted unique `(caller_func_ea, call_insn_ea)` pairs for `func_ea`.
+
+    Transparently follows callers through `FUNC_THUNK` wrappers up to `max_thunk_hops`.
+    """
+    if not IN_IDA or func_ea is None or func_ea == BADADDR:
+        return []
+
+    call_types = {
+        getattr(ida_xref, "fl_CN", 17),
+        getattr(ida_xref, "fl_CF", 16),
+    }
+    results: Set[Tuple[int, int]] = set()
+    visited_targets: Set[int] = set()
+
+    def _collect(target_ea: int, hops_left: int) -> None:
+        if target_ea in visited_targets:
+            return
+        visited_targets.add(target_ea)
+
+        try:
+            xrefs = list(ida_xref.XrefsTo(target_ea, 0))
+        except Exception:
+            xrefs = []
+
+        seen_frm: Set[int] = set()
+        for xr in xrefs:
+            try:
+                frm = int(xr.frm)
+                xtype = int(xr.type)
+                is_code = bool(getattr(xr, "iscode", True))
+            except Exception:
+                continue
+            if not is_code or frm == BADADDR or frm in seen_frm:
+                continue
+            caller_func = ida_funcs.get_func(frm)
+            if caller_func is None:
+                continue
+            caller_start = int(caller_func.start_ea)
+            if caller_start == target_ea and xtype not in call_types:
+                continue
+            seen_frm.add(frm)
+            if (caller_func.flags & ida_funcs.FUNC_THUNK) and hops_left > 0:
+                _collect(caller_start, hops_left - 1)
+            elif xtype in call_types or caller_start != target_ea:
+                results.add((caller_start, frm))
+
+    _collect(int(func_ea), max(0, int(max_thunk_hops)))
+    return sorted(results)
+
+
+def get_data_xref_funcs(global_ea: int) -> List[Tuple[int, bool]]:
+    """Return deduplicated `(func_ea, is_likely_write)` referencing `global_ea`.
+
+    Likely writers (`dr_W` / `dr_O`) are sorted ahead of pure readers (`dr_R`).
+    """
+    if not IN_IDA or global_ea is None or global_ea == BADADDR:
+        return []
+
+    dr_w = getattr(ida_xref, "dr_W", 2)
+    dr_o = getattr(ida_xref, "dr_O", 1)
+    dr_r = getattr(ida_xref, "dr_R", 3)
+
+    by_func: Dict[int, bool] = {}
+    try:
+        for xr in ida_xref.XrefsTo(int(global_ea), 0):
+            try:
+                frm = int(xr.frm)
+                xtype = int(xr.type)
+                is_code = bool(getattr(xr, "iscode", False))
+            except Exception:
+                continue
+            if is_code or frm == BADADDR:
+                continue
+            if xtype not in (dr_w, dr_o, dr_r):
+                continue
+            func = ida_funcs.get_func(frm)
+            if func is None:
+                continue
+            fea = int(func.start_ea)
+            likely_write = xtype in (dr_w, dr_o)
+            by_func[fea] = by_func.get(fea, False) or likely_write
+    except Exception:
+        pass
+
+    return sorted(by_func.items(), key=lambda item: (not item[1], item[0]))

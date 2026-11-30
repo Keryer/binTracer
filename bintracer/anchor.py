@@ -7,8 +7,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from bintracer import compat
 from bintracer.compat import BADADDR, IN_IDA, ida_hexrays, ida_idaapi, ida_name
-from bintracer.core.alias import AliasIndex
-from bintracer.core.state import BaseExpr, BaseKind, GlobalTarget, MemPathTarget, MlistTarget
+from bintracer.core.alias import AddressExpr, AliasIndex
+from bintracer.core.state import (
+    BaseExpr,
+    BaseKind,
+    GlobalTarget,
+    MemPathTarget,
+    MlistTarget,
+    OverlapKind,
+)
 from bintracer.core.summaries import normalize_symbol_name
 from bintracer.ida_ctx import CachedFunction, DecompileCache
 
@@ -163,6 +170,8 @@ def resolve_anchor(
         return [_resolve_var(query, cf)]
     if kind == "return":
         return _resolve_return(cf)
+    if kind == "out_param":
+        return _resolve_out_param(query, cf)
     if kind == "global":
         return _resolve_global(query, cf)
     raise ValueError(f"Unsupported query kind: {kind!r}")
@@ -216,6 +225,56 @@ def _resolve_call_arg(
         arg_desc = str(arg_mop.dstr())
     except Exception:
         arg_desc = f"arg{arg_idx}"
+
+    deref_offset = query.get("deref_offset")
+    deref_size = int(query.get("deref_size") or 0)
+    if deref_offset is not None:
+        alias = AliasIndex(cf)
+        addr = alias.resolve_pointer_mop(int(blk.serial), arg_mop)
+        initial_target: Any = None
+        if addr is not None:
+            off_int = int(deref_offset)
+            if addr.is_addr_of_local and addr.lvar_idx is not None:
+                initial_target = MlistTarget.from_lvar(
+                    cf.mba,
+                    addr.lvar_idx,
+                    addr.lvar_off + off_int,
+                    deref_size,
+                )
+            if initial_target is None:
+                if (
+                    addr.base.kind == BaseKind.GLOBAL
+                    and isinstance(addr.base.ident, int)
+                    and addr.offset is not None
+                ):
+                    initial_target = GlobalTarget(
+                        ea=addr.base.ident + addr.offset + off_int,
+                        size=deref_size,
+                        name=addr.base.name,
+                    )
+                else:
+                    initial_target = alias.to_mempath(
+                        addr.shift(off_int), size=deref_size
+                    )
+        if initial_target is not None:
+            return AnchorPoint(
+                cached_func=cf,
+                blk=blk,
+                top_insn=top_insn,
+                insn_ea=ea if ea != BADADDR else None,
+                pseudocode_line=line_no,
+                pseudocode=code,
+                location_desc=f"{cname}.arg[{arg_idx}]->{initial_target.describe()}",
+                initial_target=initial_target,
+                step_before_top=True,
+                metadata={
+                    "callee": cname,
+                    "callee_ea": hex(resolved_ea) if resolved_ea is not None else None,
+                    "arg_idx": arg_idx,
+                    "deref_offset": int(deref_offset),
+                    "deref_size": deref_size,
+                },
+            )
 
     return AnchorPoint(
         cached_func=cf,
@@ -340,6 +399,68 @@ def _resolve_return(cf: CachedFunction) -> List[AnchorPoint]:
     return anchors
 
 
+def _resolve_out_param(
+    query: Dict[str, Any], cf: CachedFunction
+) -> List[AnchorPoint]:
+    arg_idx = int(query["arg_idx"])
+    field_offset = query.get("field_offset")
+    eff_offset: Optional[int] = (
+        int(field_offset) if field_offset is not None else 0
+    )
+    field_size = int(query.get("field_size") or 0)
+
+    arg_lvars = [
+        (idx, lv) for idx, lv in enumerate(cf.lvars) if lv.is_arg_var()
+    ]
+    if arg_idx < 0 or arg_idx >= len(arg_lvars):
+        raise ValueError(
+            f"out_param arg_idx {arg_idx} out of range in {cf.func_name} "
+            f"(num args: {len(arg_lvars)})"
+        )
+    lvar_idx, lv = arg_lvars[arg_idx]
+    param_name = str(lv.name or f"a{arg_idx}")
+    alias = AliasIndex(cf)
+    target = alias.to_mempath(
+        AddressExpr(
+            base=BaseExpr(BaseKind.VAR, lvar_idx, param_name),
+            offset=eff_offset,
+        ),
+        size=field_size,
+    )
+
+    pairs = _iter_blocks_and_insns(cf.mba)
+    exits = [(b, i) for b, i in pairs if i.opcode == ida_hexrays.m_ret]
+    if not exits and pairs:
+        exits = [pairs[-1]]
+    if not exits:
+        raise RuntimeError(f"Function {cf.func_name} has no microcode instructions.")
+
+    anchors: List[AnchorPoint] = []
+    for blk, top_insn in exits:
+        ea = int(top_insn.ea) if top_insn.ea != BADADDR else None
+        pline, pcode = cf.get_pseudocode_for_ea(ea)
+        anchors.append(
+            AnchorPoint(
+                cached_func=cf,
+                blk=blk,
+                top_insn=top_insn,
+                insn_ea=ea,
+                pseudocode_line=pline,
+                pseudocode=pcode,
+                location_desc=target.describe(),
+                initial_target=target,
+                step_before_top=top_insn.opcode == ida_hexrays.m_ret,
+                metadata={
+                    "arg_idx": arg_idx,
+                    "param_name": param_name,
+                    "field_offset": eff_offset,
+                    "field_size": field_size,
+                },
+            )
+        )
+    return anchors
+
+
 def _resolve_global(query: Dict[str, Any], cf: CachedFunction) -> List[AnchorPoint]:
     gea = parse_ea(query.get("global_ea"))
     gname = str(query.get("global_name") or "")
@@ -352,6 +473,7 @@ def _resolve_global(query: Dict[str, Any], cf: CachedFunction) -> List[AnchorPoi
     if not gname:
         gname = compat.get_name_safe(gea) or f"0x{gea:x}"
     gsize = int(query.get("size") or 0)
+    writes_only = bool(query.get("writes_only", False))
     target = GlobalTarget(ea=gea, size=gsize, name=gname)
 
     insn_ea = parse_ea(query.get("insn_ea"))
@@ -374,12 +496,82 @@ def _resolve_global(query: Dict[str, Any], cf: CachedFunction) -> List[AnchorPoi
             )
         ]
 
-    # Otherwise start from every return / function exit instruction.
     pairs = _iter_blocks_and_insns(cf.mba)
+    if writes_only:
+        alias = AliasIndex(cf)
+        write_sites: List[Tuple[Any, Any]] = []
+        for blk, insn in pairs:
+            bserial = int(blk.serial)
+            matched = False
+            if insn.d is not None and insn.d.t == ida_hexrays.mop_v:
+                dst_sz = int(getattr(insn.d, "size", 0) or 0)
+                if target.overlap_range(int(insn.d.g), dst_sz) != OverlapKind.NONE:
+                    matched = True
+            if not matched and insn.opcode == ida_hexrays.m_stx:
+                addr = alias.resolve_pointer_mop(bserial, insn.d)
+                if (
+                    addr is not None
+                    and addr.base.kind == BaseKind.GLOBAL
+                    and isinstance(addr.base.ident, int)
+                ):
+                    if addr.offset is None:
+                        matched = True
+                    else:
+                        vsz = int(getattr(insn.l, "size", 0) or 0)
+                        if (
+                            target.overlap_range(
+                                addr.base.ident + addr.offset, vsz
+                            )
+                            != OverlapKind.NONE
+                        ):
+                            matched = True
+            if not matched:
+                for cinsn in find_calls_in_insn(insn):
+                    if cinsn.d is None or cinsn.d.f is None:
+                        continue
+                    for arg_mop in cinsn.d.f.args:
+                        addr = alias.resolve_pointer_mop(bserial, arg_mop)
+                        if (
+                            addr is not None
+                            and addr.base.kind == BaseKind.GLOBAL
+                            and isinstance(addr.base.ident, int)
+                            and addr.offset is not None
+                            and target.overlap_range(
+                                addr.base.ident + addr.offset, 0
+                            )
+                            != OverlapKind.NONE
+                        ):
+                            matched = True
+                            break
+                    if matched:
+                        break
+            if matched:
+                write_sites.append((blk, insn))
+
+        anchors: List[AnchorPoint] = []
+        for blk, top_insn in write_sites:
+            ea = int(top_insn.ea) if top_insn.ea != BADADDR else None
+            pline, pcode = cf.get_pseudocode_for_ea(ea)
+            anchors.append(
+                AnchorPoint(
+                    cached_func=cf,
+                    blk=blk,
+                    top_insn=top_insn,
+                    insn_ea=ea,
+                    pseudocode_line=pline,
+                    pseudocode=pcode,
+                    location_desc=target.describe(),
+                    initial_target=target,
+                    step_before_top=False,
+                )
+            )
+        return anchors
+
+    # Otherwise start from every return / function exit instruction.
     exits = [(b, i) for b, i in pairs if i.opcode == ida_hexrays.m_ret]
     if not exits and pairs:
         exits = [pairs[-1]]
-    anchors: List[AnchorPoint] = []
+    anchors = []
     for blk, top_insn in exits:
         ea = int(top_insn.ea) if top_insn.ea != BADADDR else None
         pline, pcode = cf.get_pseudocode_for_ea(ea)

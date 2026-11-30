@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shlex
 import sys
 import traceback
 from typing import Any, Dict, List, Optional
@@ -16,7 +17,9 @@ if _REPO_ROOT not in sys.path:
 
 from bintracer import compat
 from bintracer.compat import IN_IDA, ida_auto, ida_pro, idc
+from bintracer.core.inter import InterProceduralTracer, InterTraceConfig
 from bintracer.core.intra_backward import IntraBackwardTracer, TraceConfig
+from bintracer.core.oracle import GuardedOracle, NullOracle, OracleResolver, SubprocessOracle
 from bintracer.core.summaries import SummaryRegistry
 from bintracer.ida_ctx import DecompileCache
 
@@ -54,9 +57,52 @@ def _parse_args(argv: List[str]) -> argparse.Namespace:
         "--max-steps",
         type=int,
         default=1500,
-        help="Maximum worklist steps per trace graph.",
+        help="Maximum worklist steps per intra-procedural pass.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("intra", "inter"),
+        default="inter",
+        help="Default analysis mode: intra-procedural or context-sensitive inter-procedural.",
+    )
+    parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=3,
+        help="Maximum inter-procedural call/global hops.",
+    )
+    parser.add_argument(
+        "--max-callers",
+        type=int,
+        default=8,
+        help="Maximum callers expanded per function when call stack is empty.",
+    )
+    parser.add_argument(
+        "--oracle-cmd",
+        default=None,
+        help="Optional external Agent Oracle command (stdin/stdout JSON protocol).",
+    )
+    parser.add_argument(
+        "--oracle-budget",
+        type=int,
+        default=5,
+        help="Maximum Oracle calls allowed per CLI run.",
     )
     return parser.parse_args(argv)
+
+
+def _build_oracle(args: argparse.Namespace) -> GuardedOracle:
+    inner: OracleResolver
+    if args.oracle_cmd:
+        inner = SubprocessOracle(cmd=shlex.split(args.oracle_cmd))
+    else:
+        inner = NullOracle()
+    validator = compat.resolve_func_ea if IN_IDA else None
+    return GuardedOracle(
+        inner=inner,
+        max_calls=args.oracle_budget,
+        func_validator=validator,
+    )
 
 
 def _run_queries(args: argparse.Namespace) -> Dict[str, Any]:
@@ -67,8 +113,27 @@ def _run_queries(args: argparse.Namespace) -> Dict[str, Any]:
         summaries.load_from_json(args.summaries)
 
     ctx = DecompileCache(max_size=128)
-    config = TraceConfig(max_nodes=args.max_nodes, max_steps=args.max_steps)
-    tracer = IntraBackwardTracer(ctx=ctx, summaries=summaries, config=config)
+    intra_cfg = TraceConfig(max_nodes=args.max_nodes, max_steps=args.max_steps)
+    intra_tracer = IntraBackwardTracer(ctx=ctx, summaries=summaries, config=intra_cfg)
+    oracle = _build_oracle(args)
+    inter_cfg = InterTraceConfig(
+        max_depth=args.max_depth,
+        max_callers_per_func=args.max_callers,
+        intra_config=intra_cfg,
+    )
+    inter_tracer = InterProceduralTracer(
+        ctx=ctx,
+        summaries=summaries,
+        oracle=oracle,
+        config=inter_cfg,
+        intra_tracer=intra_tracer,
+    )
+
+    def _exec_one(q: Dict[str, Any]):
+        q_mode = str(q.get("mode", args.mode)).strip().lower()
+        if q_mode == "intra":
+            return intra_tracer.trace(q)
+        return inter_tracer.trace(q)
 
     ida_ver = ".".join(str(x) for x in compat.get_ida_version())
 
@@ -78,7 +143,7 @@ def _run_queries(args: argparse.Namespace) -> Dict[str, Any]:
         for idx, q in enumerate(raw_query["queries"]):
             qid = q.get("id", f"q{idx}")
             try:
-                graph = tracer.trace(q)
+                graph = _exec_one(q)
                 results.append(
                     {
                         "id": qid,
@@ -102,18 +167,20 @@ def _run_queries(args: argparse.Namespace) -> Dict[str, Any]:
         return {
             "ok": True,
             "mode": "batch",
+            "analysis_mode": args.mode,
             "ida_version": ida_ver,
             "results": results,
         }
 
     # Single query mode
     try:
-        graph = tracer.trace(raw_query)
+        graph = _exec_one(raw_query)
         if args.markdown:
             Path(args.markdown).write_text(graph.to_markdown(), encoding="utf-8")
         return {
             "ok": True,
             "mode": "single",
+            "analysis_mode": args.mode,
             "ida_version": ida_ver,
             "trace": graph.to_dict(),
         }
@@ -121,6 +188,7 @@ def _run_queries(args: argparse.Namespace) -> Dict[str, Any]:
         return {
             "ok": False,
             "mode": "single",
+            "analysis_mode": args.mode,
             "ida_version": ida_ver,
             "error": str(exc),
             "traceback": traceback.format_exc(),
