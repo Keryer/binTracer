@@ -13,7 +13,7 @@
 - **路径约束与边界校验提取**：在反向回溯过程中收集支配当前路径的条件分支（如长度上限判断、空指针检查），连同对应的伪代码行一起附着在溯源边上，帮助审计 Agent 区分真实漏洞与已防护路径。
 - **显式可信度与零静默失败**：每条边标注推导来源（`static_exact`、`static_may_alias`、`static_summary`、`static_rodata`、`agent_oracle`）与置信度；每个叶子节点强制给出明确终止原因（`taint_source`、`constant`、`param`、`global_entry`、`call_boundary`、`opaque_call`、`unresolved_indirect_call`、`cycle` 等）。
 - **神经符号协同（Agent Oracle）**：当静态分析遇到虚表/函数指针等间接调用或未知专有函数时，可通过 `GuardedOracle` 按需回调外部 Agent/LLM 获取候选目标或函数摘要，并经过 IDB 真实性校验后继续静态展开。
-- **面向 Agent 的增量展开与无头集成**：支持通过 `idat` / `idat64` 以单条或批量 JSON 查询执行，支持从 `max_depth` 节点按需继续向深层展开（`expand_node`）。
+- **前后端并发服务与危险点扫描**：前端 `BinTracerGateway`（HTTP JSON API + 线程安全 Python SDK）统一承载多 Agent 并发访问、多二进制路由（`binary_id`）、Worker 进程池、结果缓存、崩溃自愈与非阻塞 Oracle 调度；后端 `idat_worker` 严格单主线程常驻执行 IDA/Hex-Rays，并提供全库快速 `find_sinks` 危险调用点扫描。
 
 ---
 
@@ -21,17 +21,13 @@
 
 ```mermaid
 flowchart TB
-    Input["Agent 查询请求 (call_arg / var / return / out_param / global)"] --> Anchor["Anchor Resolver<br/>(bintracer/anchor.py)"]
-    IDA["IDA Pro 8.x / 9.x + Hex-Rays (MMAT_LVARS)"] --> Cache["DecompileCache & Compat<br/>(ida_ctx.py / compat.py)"]
-    Cache --> Anchor
-    Cache --> Alias["AliasIndex & 逃逸分析<br/>(core/alias.py)"]
-    Anchor --> Intra["IntraBackwardTracer<br/>双轨目标: mlist_t + MemPath<br/>CFG 反向 Worklist + Guard 提取"]
-    Alias --> Intra
-    Intra --> Inter["InterProceduralTracer<br/>CallStack 上下文敏感调度<br/>Caller / Callee / OutParam / Global"]
-    Summaries["SummaryRegistry<br/>libc / POSIX / Win32 摘要"] --> Intra
-    Summaries --> Inter
-    Oracle["GuardedOracle<br/>(Subprocess / OpenAI / Callback)<br/>缓存 + 预算 + 置信度 + IDB 防幻觉校验"] <--> Inter
-    Inter --> Graph["TraceGraph<br/>结构化 JSON / 紧凑 Markdown 视图"]
+    Agents["多个并发 AI Agent / 审计脚本<br/>(HTTP JSON API / BinTracerClient SDK)"] --> GW["Frontend: BinTracerGateway<br/>(并发队列 + binary_id 路由 + LRU 缓存 + 进程守护)"]
+    GW <--> Oracle["GuardedOracle (非阻塞异步调度)<br/>(Subprocess / OpenAI / Callback + 防幻觉校验)"]
+    GW <--> Pool["BinaryWorkerPool (单 Worker 或只读副本多进程池)<br/>NDJSON over TCP (rpc.py)"]
+    Pool --> Worker["Backend: idat_worker.py<br/>严格单主线程常驻 IDA 8.x / 9.x + Hex-Rays"]
+    Worker --> Cache["DecompileCache & AliasIndex & SinkRegistry"]
+    Cache --> Engine["Anchor -> IntraBackwardTracer -> InterProceduralTracer<br/>(mlist_t + MemPath 双轨 / CallStack / Guards / Summaries)"]
+    Engine --> Graph["TraceGraph<br/>结构化 JSON / 紧凑 Markdown 视图"]
 ```
 
 ### 1. Hex-Rays `MMAT_LVARS` 与双轨状态建模
@@ -77,13 +73,18 @@ binTracer/
 │   │   ├── state.py            # 双轨目标模型（MlistTarget / MemPathTarget / GlobalTarget）
 │   │   ├── alias.py            # 函数内指针偏移归一化与 mop_a 取址逃逸分析
 │   │   ├── summaries.py        # 符号规范化与内置/自定义函数摘要注册表
+│   │   ├── sinks.py            # 危险调用点（Sink）规则库与全库/单函数快速扫描
 │   │   ├── intra_backward.py   # 函数内 CFG 反向切片引擎与路径 Guard 提取
 │   │   ├── inter.py            # 上下文敏感跨函数调度引擎、expand_node 与动态摘要计算
 │   │   └── oracle.py           # OracleResolver 接口（Subprocess / OpenAI / Callback / Null）与 GuardedOracle
 │   ├── model/
 │   │   └── graph.py            # TraceGraph / TraceNode / TraceEdge / GuardCondition 模型与序列化
 │   └── runtime/
-│       └── idat_cli.py         # Headless idat / idat64 命令行入口（支持单条与批量查询）
+│       ├── rpc.py              # 单线程安全 NDJSON TCP RPC 服务端与线程安全客户端
+│       ├── idat_worker.py      # 单主线程常驻 IDA 后端服务（热缓存复用与静态执行）
+│       ├── gateway.py          # 并发 HTTP JSON Gateway（多二进制路由、WorkerPool、缓存与异步 Oracle）
+│       ├── client.py           # 面向并发审计 Agent 的线程安全 Python SDK（BinTracerClient）
+│       └── idat_cli.py         # Headless idat / idat64 单次与批量命令行入口
 └── tests/
     ├── unit/                   # 脱离 IDA 可直接运行的纯 Python 单元测试
     └── integration/            # x64 C 测试靶场与 Linux idat 端到端回归测试脚本
@@ -98,7 +99,60 @@ binTracer/
 - **Python**：3.8 及以上（无第三方强制运行时依赖，纯标准库实现）
 - **IDA Pro**：8.x 或 9.x（需配备对应架构的 Hex-Rays Decompiler 插件）
 
-### Headless `idat` 命令行用法
+### 前后端并发服务模式（HTTP Gateway + Python SDK）
+
+当多个审计 Agent 需要并发访问 IDA 后端时，推荐启动常驻 `BinTracerGateway`：后端 `idat_worker` 仅冷启动加载一次二进制并保持严格的**单主线程**安全运行，前端 Gateway 负责多 Agent 并发排队、按 `binary_id` 路由（单 Worker 或多副本 Pool）、查询结果缓存、异常自愈以及**非阻塞异步 Oracle 调度**（等待外部 LLM 时绝不阻塞 IDA 主线程）。
+
+#### 1. 启动 HTTP Gateway
+
+```bash
+# 托管单个二进制（默认 binary_id="default"），并启用外部 Agent Oracle
+python3 -m bintracer.runtime.gateway \
+  --host 127.0.0.1 --port 8080 \
+  --binary target=/path/to/target.i64 \
+  --workers 2 \
+  --oracle-cmd "python3 /path/to/oracle.py"
+
+# 同时托管多个不同二进制，分别路由
+python3 -m bintracer.runtime.gateway \
+  --binary httpd=/path/to/httpd.i64 \
+  --binary libcgi=/path/to/libcgi.so.i64 \
+  --idat /opt/ida-9.0/idat
+```
+
+#### 2. HTTP JSON API 端点
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /v1/health` | 健康检查，返回已注册 `binary_id` 列表与 Oracle 统计信息 |
+| `GET /v1/workers` | 查看各 `BinaryWorkerPool` 状态、队列空闲数与重启次数 |
+| `POST /v1/binaries` | 运行时动态注册/挂载新的二进制或外部 Worker 端点 |
+| `DELETE /v1/binaries/<binary_id>` | 卸载并关闭对应二进制的 Worker Pool |
+| `POST /v1/sinks` | 扫描危险函数调用点（如 `system`/`strcpy`/`memcpy`/`printf`），直接返回 `suggested_queries` |
+| `POST /v1/pseudocode` | 获取带行号的函数反编译伪代码 |
+| `POST /v1/trace` | 发起函数内或上下文敏感跨函数反向溯源（返回 `trace_id` 与完整图） |
+| `POST /v1/expand` | 基于 `trace_id` 对 `max_depth` 节点做按需增量展开 |
+| `POST /v1/summaries/register` | 向指定二进制池的全部 Worker 广播注册自定义函数摘要并刷新缓存 |
+| `POST /v1/summaries/compute` | 自动推导并缓存内部函数的 `FunctionSummary` |
+
+#### 3. 通过 `BinTracerClient` 并发调用
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from bintracer.runtime.client import BinTracerClient
+
+client = BinTracerClient("http://127.0.0.1:8080", default_binary_id="target")
+
+# 1. 全库快速扫描危险调用点
+sinks = client.find_sinks(categories=["command_injection", "buffer_overflow"])
+queries = [q for item in sinks["findings"] for q in item["suggested_queries"]]
+
+# 2. 多 Agent / 多线程并发溯源
+with ThreadPoolExecutor(max_workers=8) as pool:
+    traces = list(pool.map(client.trace, queries))
+```
+
+### Headless `idat` 单次命令行用法
 
 在 Linux 服务器上直接通过 IDA 无头模式运行单条或批量溯源分析：
 
@@ -269,6 +323,9 @@ python3 tests/integration/run_idat_tests.py --opt -O1
 # 跨函数与 Agent Oracle 回归测试（覆盖向上溯源、上下文敏感防泄漏、出参、跨函数结构体、全局写点、递归环、Oracle 间接调用）
 python3 tests/integration/run_idat_m2_tests.py --opt -O1
 
+# 前后端并发 Gateway + idat_worker + BinTracerClient 端到端集成测试
+python3 tests/integration/run_gateway_e2e.py --opt -O1
+
 # 如 idat 不在 PATH 中，可显式指定路径
-python3 tests/integration/run_idat_m2_tests.py --idat /opt/ida-9.0/idat --opt -O1
+python3 tests/integration/run_gateway_e2e.py --idat /opt/ida-9.0/idat --opt -O1
 ```
