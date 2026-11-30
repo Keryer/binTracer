@@ -1,0 +1,81 @@
+{
+  "queries": [
+    {
+      "id": "case_arith_chain",
+      "kind": "call_arg",
+      "func": "case_arith_chain",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_branch_merge",
+      "kind": "call_arg",
+      "func": "case_branch_merge",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_guard_check",
+      "kind": "call_arg",
+      "func": "case_guard_check",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_struct_fields",
+      "kind": "call_arg",
+      "func": "case_struct_fields",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_stack_memcpy_recv",
+      "kind": "call_arg",
+      "func": "case_stack_memcpy_recv",
+      "callee": "sink_consume_ptr",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_addr_taken_ptr",
+      "kind": "call_arg",
+      "func": "case_addr_taken_ptr",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_loop_cycle",
+      "kind": "call_arg",
+      "func": "case_loop_cycle",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_zero_const",
+      "kind": "call_arg",
+      "func": "case_zero_const",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_rodata_table",
+      "kind": "call_arg",
+      "func": "case_rodata_table",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_indirect_call",
+      "kind": "call_arg",
+      "func": "case_indirect_call",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_static_rodata_icall",
+      "kind": "call_arg",
+      "func": "case_static_rodata_icall",
+      "callee": "sink_consume",
+      "arg_idx": 0
+    }
+  ]
+}
