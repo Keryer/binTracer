@@ -184,6 +184,27 @@ class BinTracerClient:
             payload["func_ea"] = func_ea
         return self._request("POST", "/v1/pseudocode", payload)
 
+    def dump_function_ir(
+        self,
+        func: Optional[str] = None,
+        func_ea: Optional[Any] = None,
+        binary_id: Optional[str] = None,
+        max_blocks: int = 128,
+        max_insns_per_block: int = 128,
+        use_cache: bool = True,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "binary_id": binary_id or self.default_binary_id,
+            "max_blocks": int(max_blocks),
+            "max_insns_per_block": int(max_insns_per_block),
+            "use_cache": use_cache,
+        }
+        if func is not None:
+            payload["func"] = func
+        if func_ea is not None:
+            payload["func_ea"] = func_ea
+        return self._request("POST", "/v1/ir", payload)
+
     def register_summary(
         self,
         summary: Dict[str, Any],

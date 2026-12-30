@@ -81,6 +81,10 @@ binTracer/
 │   │   └── oracle.py           # OracleResolver 接口（Subprocess / OpenAI / Callback / Null）与 GuardedOracle
 │   ├── model/
 │   │   └── graph.py            # TraceGraph / TraceNode / TraceEdge / GuardCondition 模型与序列化
+│   ├── eval/
+│   │   ├── dataset.py          # 多格式函数级 ELF 数据集加载器（JSON / JSONL / CSV / TSV）
+│   │   ├── metrics.py          # TP/FP/TN/FN 评分、断链归因、Top Opaque Callees 与报告生成
+│   │   └── runner.py           # 逐 ELF 生命周期隔离的批处理评测与失败 IR 诊断导出器
 │   └── runtime/
 │       ├── rpc.py              # 单线程安全 NDJSON TCP RPC 服务端与线程安全客户端
 │       ├── idat_worker.py      # 单主线程常驻 IDA 后端服务（热缓存复用与静态执行）
@@ -132,6 +136,7 @@ python3 -m bintracer.runtime.gateway \
 | `DELETE /v1/binaries/<binary_id>` | 卸载并关闭对应二进制的 Worker Pool |
 | `POST /v1/sinks` | 扫描危险函数调用点（如 `system`/`strcpy`/`memcpy`/`printf`），直接返回 `suggested_queries` |
 | `POST /v1/pseudocode` | 获取带行号的函数反编译伪代码 |
+| `POST /v1/ir` | 导出函数伪代码、局部变量表、逃逸集合与 `MMAT_LVARS` 微代码（用于诊断） |
 | `POST /v1/trace` | 发起函数内或上下文敏感跨函数反向溯源（返回 `trace_id` 与完整图） |
 | `POST /v1/expand` | 基于 `trace_id` 对 `max_depth` 节点做按需增量展开 |
 | `POST /v1/summaries/register` | 向指定二进制池的全部 Worker 广播注册自定义函数摘要并刷新缓存 |
@@ -302,6 +307,42 @@ idat64 -A -L/tmp/ida.log \
 ```
 
 如果在 Python 进程内直接嵌入 `binTracer`，也可使用 `OpenAICompatOracle` 直接对接 OpenAI 兼容模型接口，或使用 `CallbackOracle` 绑定自定义 Python 回调。
+
+---
+
+## 数据集批量评测与失败诊断
+
+针对带有函数级标签的 ELF 数据集，可使用 `bintracer.eval.runner` 自动完成逐 ELF 加载、危险点扫描、批量反向溯源、Precision/Recall/F1 统计、断链归因（`no_sink_found`、`broken_by_opaque_call`、`broken_by_unresolved_icall`、`broken_by_no_writer`、`guarded_path` 等），并自动将失败样本（`FN` / `FP` / `ERROR`）的伪代码、TraceGraph 以及 `MMAT_LVARS` 微代码导出为诊断包。
+
+### 清单格式（JSON / JSONL / CSV / TSV）
+
+支持常见字段别名，并会自动识别 `func` 中的 `0x...` 十六进制地址（兼容 stripped ELF）：
+
+```json
+[
+  {"elf": "httpd", "func": "handle_cgi", "label": 1, "cwe": "CWE-78", "category": "command_injection"},
+  {"elf": "httpd", "func": "0x4021a0", "label": 0, "cwe": "CWE-120"}
+]
+```
+
+### 运行评测
+
+```bash
+python3 -m bintracer.eval.runner \
+  --manifest /path/to/labels.jsonl \
+  --dataset-root /path/to/elves \
+  --out-dir /tmp/bintracer_eval \
+  --idat /opt/ida-9.0/idat \
+  --workers 2 \
+  --max-depth 4 \
+  --dump-diagnostics failures \
+  --resume
+```
+
+输出目录包含：
+- `results.jsonl`：逐样本流式落盘结果（支持 `--resume` 断点续跑）；
+- `report.json` / `report.md`：混淆矩阵、Precision/Recall/F1、FN/FP/ERROR 归因表、Top Opaque Callees 与分组指标；
+- `diagnostics/*.diag.json`：失败样本的目标函数与边界函数完整伪代码、`lvars` 及 `MMAT_LVARS` 微代码片段。
 
 ---
 

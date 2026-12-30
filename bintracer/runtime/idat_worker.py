@@ -17,7 +17,8 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from bintracer import compat
-from bintracer.compat import IN_IDA, ida_auto, ida_nalt, ida_pro, idc
+from bintracer.compat import BADADDR, IN_IDA, ida_auto, ida_nalt, ida_pro, idc
+from bintracer.core.alias import AliasIndex
 from bintracer.core.inter import InterProceduralTracer, InterTraceConfig
 from bintracer.core.intra_backward import IntraBackwardTracer, TraceConfig
 from bintracer.core.oracle import (
@@ -222,6 +223,9 @@ class IdatWorkerApp:
                 "text": numbered,
             }
 
+        if method == "dump_function_ir":
+            return self._handle_dump_function_ir(params)
+
         if method == "compute_summary":
             func_spec = params.get("func_ea")
             if func_spec is None:
@@ -263,6 +267,97 @@ class IdatWorkerApp:
             return {"shutting_down": True}
 
         raise RpcError("MethodNotFound", f"Unknown RPC method: {method!r}")
+
+    def _handle_dump_function_ir(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        func_spec = params.get("func_ea")
+        if func_spec is None:
+            func_spec = params.get("func")
+        if func_spec is None:
+            raise RpcError("InvalidParams", "`func` or `func_ea` is required.")
+        max_blocks = max(1, int(params.get("max_blocks", 128)))
+        max_insns = max(1, int(params.get("max_insns_per_block", 128)))
+
+        cf = self.ctx.get(func_spec)
+        alias = AliasIndex(cf)
+        numbered = self.ctx.get_pseudocode_window(
+            cf, center_line=1, radius=len(cf.pseudocode_lines), max_lines=10000
+        )
+
+        lvars_out: List[Dict[str, Any]] = []
+        for idx, lv in enumerate(cf.lvars):
+            entry: Dict[str, Any] = {"idx": idx, "name": ""}
+            try:
+                entry["name"] = str(lv.name or "")
+            except Exception:
+                pass
+            try:
+                entry["width"] = int(lv.width)
+            except Exception:
+                entry["width"] = 0
+            try:
+                entry["is_arg"] = bool(lv.is_arg_var())
+            except Exception:
+                entry["is_arg"] = False
+            try:
+                entry["is_stk"] = bool(lv.is_stk_var())
+            except Exception:
+                entry["is_stk"] = False
+            try:
+                entry["type"] = str(lv.type())
+            except Exception:
+                entry["type"] = ""
+            lvars_out.append(entry)
+
+        blocks_out: List[Dict[str, Any]] = []
+        total_blocks = int(cf.mba.qty) if cf.mba is not None else 0
+        for i in range(min(total_blocks, max_blocks)):
+            blk = cf.mba.get_mblock(i)
+            if blk is None:
+                continue
+            try:
+                preds = [int(p) for p in blk.predset]
+            except Exception:
+                preds = []
+            try:
+                succs = [int(s) for s in blk.succset]
+            except Exception:
+                succs = []
+            insns_out: List[Dict[str, Any]] = []
+            cur = blk.head
+            count = 0
+            while cur is not None and count < max_insns:
+                try:
+                    iea = int(cur.ea)
+                    ea_str: Optional[str] = hex(iea) if iea != BADADDR else None
+                except Exception:
+                    ea_str = None
+                try:
+                    dstr = str(cur.dstr())
+                except Exception:
+                    dstr = ""
+                insns_out.append({"ea": ea_str, "dstr": dstr})
+                cur = cur.next
+                count += 1
+            blocks_out.append(
+                {
+                    "serial": int(blk.serial),
+                    "preds": preds,
+                    "succs": succs,
+                    "insns": insns_out,
+                    "truncated": cur is not None,
+                }
+            )
+
+        return {
+            "func_ea": hex(cf.func_ea),
+            "func_name": cf.func_name,
+            "pseudocode_lines": list(cf.pseudocode_lines),
+            "pseudocode_text": numbered,
+            "lvars": lvars_out,
+            "address_taken_lvars": sorted(int(x) for x in alias.address_taken_lvars),
+            "blocks": blocks_out,
+            "blocks_truncated": total_blocks > max_blocks,
+        }
 
     def _handle_apply_oracle(self, params: Dict[str, Any]) -> Dict[str, Any]:
         trace_id = str(params["trace_id"])

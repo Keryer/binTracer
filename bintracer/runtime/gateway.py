@@ -514,6 +514,8 @@ class BinTracerGateway:
                         res = gateway.handle_sinks(body)
                     elif path == "/v1/pseudocode":
                         res = gateway.handle_pseudocode(body)
+                    elif path == "/v1/ir":
+                        res = gateway.handle_dump_ir(body)
                     elif path == "/v1/summaries/register":
                         res = gateway.handle_register_summary(body)
                     elif path == "/v1/summaries/compute":
@@ -860,6 +862,29 @@ class BinTracerGateway:
                 cached["cache_hit"] = True
                 return cached
         res, widx = pool.call("get_pseudocode", params)
+        res["binary_id"] = pool.binary_id
+        res["worker_idx"] = widx
+        res["cache_hit"] = False
+        if use_cache:
+            pool.cache_put(ckey, res)
+        return res
+
+    def handle_dump_ir(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        pool = self._get_pool(body.get("binary_id"))
+        params = {
+            "func": body.get("func"),
+            "func_ea": body.get("func_ea"),
+            "max_blocks": int(body.get("max_blocks", 128)),
+            "max_insns_per_block": int(body.get("max_insns_per_block", 128)),
+        }
+        use_cache = bool(body.get("use_cache", True))
+        ckey = _canonical_key("dump_function_ir", params)
+        if use_cache:
+            cached = pool.cache_get(ckey)
+            if cached is not None:
+                cached["cache_hit"] = True
+                return cached
+        res, widx = pool.call("dump_function_ir", params)
         res["binary_id"] = pool.binary_id
         res["worker_idx"] = widx
         res["cache_hit"] = False
