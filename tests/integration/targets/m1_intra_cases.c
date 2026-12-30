@@ -15,7 +15,7 @@ typedef struct {
 typedef int (*handler_fn)(int);
 
 static volatile int g_sink_hole = 0;
-static volatile const void *g_ptr_hole = NULL;
+static const void *volatile g_ptr_hole = NULL;
 
 __attribute__((noinline))
 void sink_consume(int val) {
@@ -25,6 +25,9 @@ void sink_consume(int val) {
 __attribute__((noinline))
 void sink_consume_ptr(const void *ptr) {
     g_ptr_hole = ptr;
+    if (ptr != NULL) {
+        g_sink_hole += ((const unsigned char *)ptr)[0];
+    }
 }
 
 __attribute__((noinline))

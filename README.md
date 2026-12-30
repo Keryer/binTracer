@@ -10,6 +10,7 @@
 
 - **精准的函数内反向切片**：直接工作在 Hex-Rays `MMAT_LVARS` 阶段，处理嵌套微指令（`mop_d`）、寄存器/栈字节区间部分覆写、取址逃逸（`mop_a` / `&var`）、常量折叠与只读段（`.rodata`/`.rdata`）查表。
 - **上下文敏感跨函数溯源**：基于调用栈（Call-String）精确匹配调用与返回，避免共享工具函数将无关调用点污染到当前审计路径；支持向上追溯 Caller 实参、向下钻取 Callee 返回值与出参写入（`out_param`）、跨函数结构体指针字段透传，以及全局变量跨函数写入点关联。
+- **纯静态间接调用、虚表/`ops` 表与反向回调链消解**：将函数指针作为一等值建模，通过引擎自举 `call_target` 反向求值、二级虚表/`ops` 函数表还原（`FunctionTableIndex`，兼容 `.rodata` 与 PIE `.data.rel.ro`）、有界动态跳表枚举以及基于数据引用的反向回调函数 Caller 发现（`CallbackIndex`），无需 LLM 即可静态打通局部/分支函数指针、高阶传参回调、C++ 虚函数、结构体操作表及路由回调链。
 - **路径约束与边界校验提取**：在反向回溯过程中收集支配当前路径的条件分支（如长度上限判断、空指针检查），连同对应的伪代码行一起附着在溯源边上，帮助审计 Agent 区分真实漏洞与已防护路径。
 - **显式可信度与零静默失败**：每条边标注推导来源（`static_exact`、`static_may_alias`、`static_summary`、`static_rodata`、`agent_oracle`）与置信度；每个叶子节点强制给出明确终止原因（`taint_source`、`constant`、`param`、`global_entry`、`call_boundary`、`opaque_call`、`unresolved_indirect_call`、`cycle` 等）。
 - **神经符号协同（Agent Oracle）**：当静态分析遇到虚表/函数指针等间接调用或未知专有函数时，可通过 `GuardedOracle` 按需回调外部 Agent/LLM 获取候选目标或函数摘要，并经过 IDB 真实性校验后继续静态展开。
@@ -72,6 +73,7 @@ binTracer/
 │   ├── core/
 │   │   ├── state.py            # 双轨目标模型（MlistTarget / MemPathTarget / GlobalTarget）
 │   │   ├── alias.py            # 函数内指针偏移归一化与 mop_a 取址逃逸分析
+│   │   ├── icall.py            # 静态间接调用消解、FunctionTableIndex（虚表/ops表/跳表）与 CallbackIndex
 │   │   ├── summaries.py        # 符号规范化与内置/自定义函数摘要注册表
 │   │   ├── sinks.py            # 危险调用点（Sink）规则库与全库/单函数快速扫描
 │   │   ├── intra_backward.py   # 函数内 CFG 反向切片引擎与路径 Guard 提取
@@ -185,7 +187,7 @@ idat64 -A -L/tmp/ida.log \
 
 ### 查询格式（Query Schema）
 
-支持 5 种查询锚点类型（`kind`）：
+支持 6 种查询锚点类型（`kind`）：
 
 1. **`call_arg`**：追溯某次函数调用的第 `arg_idx` 个实参（漏洞审计最常用）
    ```json
@@ -213,8 +215,9 @@ idat64 -A -L/tmp/ida.log \
 3. **`return`**：追溯函数所有 `return` 语句的返回值来源（`{"kind": "return", "func": "sub_401000"}`）。
 4. **`out_param`**：追溯函数通过指针形参写入给调用方的数据来源（`func`、`arg_idx`、可选 `field_offset` / `field_size`）。
 5. **`global`**：追溯全局变量在当前函数内的写入来源（`func`、`global_ea` 或 `global_name`，可选 `size`、`insn_ea`、`writes_only`）。
+6. **`call_target`**：直接追溯某次间接调用（`m_icall`）的目标函数指针表达式来源（`func`、可选 `call_ea` / `occurrence` / `peel_outer_load`）。
 
-**批量查询与单条覆盖**：将多条查询放入 `{"queries": [ ... ]}` 即可共享同一次 IDA 反编译缓存；每条查询内部还可通过 `"mode"`、`"max_depth"`、`"expand_callers"`、`"expand_callees"`、`"expand_outparams"`、`"expand_globals"`、`"use_oracle"` 覆盖全局设置。
+**批量查询与单条覆盖**：将多条查询放入 `{"queries": [ ... ]}` 即可共享同一次 IDA 反编译缓存；每条查询内部还可通过 `"mode"`、`"max_depth"`、`"expand_callers"`、`"expand_callees"`、`"expand_outparams"`、`"expand_globals"`、`"resolve_icalls_statically"`、`"expand_callback_callers"`、`"max_icall_targets"`、`"use_oracle"` 覆盖全局设置。
 
 ### 输出结果结构
 
@@ -322,6 +325,9 @@ python3 tests/integration/run_idat_tests.py --opt -O1
 
 # 跨函数与 Agent Oracle 回归测试（覆盖向上溯源、上下文敏感防泄漏、出参、跨函数结构体、全局写点、递归环、Oracle 间接调用）
 python3 tests/integration/run_idat_m2_tests.py --opt -O1
+
+# 纯静态间接调用、虚表/ops 函数表、动态跳表与反向回调链回归测试
+python3 tests/integration/run_idat_m3_tests.py --opt -O1
 
 # 前后端并发 Gateway + idat_worker + BinTracerClient 端到端集成测试
 python3 tests/integration/run_gateway_e2e.py --opt -O1

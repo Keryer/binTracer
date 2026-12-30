@@ -8,7 +8,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from bintracer import compat
 from bintracer.anchor import describe_callee_mop, find_calls_in_insn
-from bintracer.compat import BADADDR, IN_IDA, ida_funcs, ida_name
+from bintracer.compat import BADADDR, IN_IDA, ida_funcs, ida_hexrays, ida_name
+from bintracer.core.alias import AliasIndex
+from bintracer.core.intra_backward import IntraBackwardTracer
 from bintracer.core.summaries import normalize_symbol_name
 from bintracer.ida_ctx import DecompileCache
 
@@ -227,44 +229,73 @@ def find_sinks(
 
     if func_filter is not None:
         cf = ctx.get(func_filter)
+        alias = AliasIndex(cf)
+        tracer = IntraBackwardTracer(ctx=ctx)
         for i in range(int(cf.mba.qty)):
             blk = cf.mba.get_mblock(i)
             if blk is None:
                 continue
+            bserial = int(blk.serial)
             cur = blk.head
             while cur is not None:
                 for cinsn in find_calls_in_insn(cur):
-                    rea, rname, _is_ext = describe_callee_mop(cinsn, ctx)
-                    rule = reg.lookup(rname)
-                    if rule is None:
-                        continue
-                    if cat_filter is not None and rule.category not in cat_filter:
-                        continue
+                    resolved_targets: List[Tuple[Optional[int], str]] = []
+                    if IN_IDA and cinsn.opcode == ida_hexrays.m_icall:
+                        rea, rname, _ext, unres, _sum, _rk, cands = (
+                            tracer._resolve_call_semantics(
+                                cinsn, bserial, alias, cf=cf, blk=blk, top_insn=cur
+                            )
+                        )
+                        if not unres:
+                            resolved_targets.append((rea, rname))
+                        else:
+                            for cand in cands:
+                                cea_s = cand.get("ea")
+                                cname_s = str(cand.get("name") or "")
+                                if cname_s:
+                                    resolved_targets.append(
+                                        (
+                                            int(cea_s, 16)
+                                            if isinstance(cea_s, str) and cea_s.startswith("0x")
+                                            else None,
+                                            cname_s,
+                                        )
+                                    )
+                    else:
+                        rea, rname, _is_ext = describe_callee_mop(cinsn, ctx)
+                        resolved_targets.append((rea, rname))
+
                     cea = int(cinsn.ea) if cinsn.ea != BADADDR else int(cur.ea)
                     if cea == BADADDR:
                         cea = cf.func_ea
-                    key = (cf.func_ea, cea, rule.name)
-                    if key in seen_sites:
-                        continue
-                    seen_sites.add(key)
-                    findings.append(
-                        SinkFinding(
-                            sink_name=rname,
-                            canonical_name=rule.name,
-                            category=rule.category,
-                            severity=rule.severity,
-                            caller_func_ea=cf.func_ea,
-                            caller_func_name=cf.func_name,
-                            call_ea=cea,
-                            callee_ea=rea,
-                            tainted_args=list(rule.tainted_args),
-                            suggested_queries=_build_suggested_queries(
-                                cf.func_ea, cea, rule.tainted_args
-                            ),
+                    for rea_item, rname_item in resolved_targets:
+                        rule = reg.lookup(rname_item)
+                        if rule is None:
+                            continue
+                        if cat_filter is not None and rule.category not in cat_filter:
+                            continue
+                        key = (cf.func_ea, cea, rule.name)
+                        if key in seen_sites:
+                            continue
+                        seen_sites.add(key)
+                        findings.append(
+                            SinkFinding(
+                                sink_name=rname_item,
+                                canonical_name=rule.name,
+                                category=rule.category,
+                                severity=rule.severity,
+                                caller_func_ea=cf.func_ea,
+                                caller_func_name=cf.func_name,
+                                call_ea=cea,
+                                callee_ea=rea_item,
+                                tainted_args=list(rule.tainted_args),
+                                suggested_queries=_build_suggested_queries(
+                                    cf.func_ea, cea, rule.tainted_args
+                                ),
+                            )
                         )
-                    )
-                    if len(findings) >= max_findings:
-                        return findings
+                        if len(findings) >= max_findings:
+                            return findings
                 cur = cur.next
         return findings
 
@@ -299,7 +330,11 @@ def find_sinks(
             continue
         if cat_filter is not None and rule.category not in cat_filter:
             continue
-        callers = compat.get_code_callers(target_ea)
+        callers = list(compat.get_code_callers(target_ea))
+        cb_index = ctx.get_callback_index() if ctx is not None else None
+        if cb_index is not None:
+            for site in cb_index.find_indirect_callers(target_ea):
+                callers.append((site.caller_func_ea, site.call_ea))
         for caller_ea, call_ea in callers:
             key = (caller_ea, call_ea, rule.name)
             if key in seen_sites:

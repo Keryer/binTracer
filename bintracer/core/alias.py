@@ -113,7 +113,7 @@ class AliasIndex:
         matches: Set[int] = set()
         for idx, lv in enumerate(self.lvars):
             try:
-                if lv.is_stk_var():
+                if compat.is_stk_lvar(lv):
                     start = int(lv.get_stkoff())
                     end = start + max(1, int(lv.width))
                     if start <= stkoff < end:

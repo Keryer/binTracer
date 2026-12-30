@@ -48,7 +48,8 @@
       "kind": "call_arg",
       "func": "case_icall_with_oracle",
       "callee": "sink_consume_m2",
-      "arg_idx": 0
+      "arg_idx": 0,
+      "resolve_icalls_statically": false
     }
   ]
 }

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional, Union
 
+from bintracer import compat
 from bintracer.compat import IN_IDA, ida_hexrays
 
 
@@ -208,7 +209,7 @@ class MlistTarget:
     def subtract(self, def_mlist: Any) -> Optional["MlistTarget"]:
         if not IN_IDA or def_mlist is None:
             return self
-        new_ml = ida_hexrays.mlist_t(self.mlist)
+        new_ml = compat.clone_mlist(self.mlist)
         new_ml.sub(def_mlist)
         if new_ml.empty():
             return None

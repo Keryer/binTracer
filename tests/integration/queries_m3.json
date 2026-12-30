@@ -1,0 +1,46 @@
+{
+  "queries": [
+    {
+      "id": "case_local_branch_fp",
+      "kind": "call_arg",
+      "func": "case_local_branch_fp",
+      "callee": "sink_consume_m3",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_higher_order_param_fp",
+      "kind": "call_arg",
+      "func": "case_higher_order_param_fp",
+      "callee": "sink_consume_m3",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_struct_ops_table",
+      "kind": "call_arg",
+      "func": "case_struct_ops_table",
+      "callee": "sink_consume_m3",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_simulated_vtable",
+      "kind": "call_arg",
+      "func": "case_simulated_vtable",
+      "callee": "sink_consume_m3",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_dispatch_array",
+      "kind": "call_arg",
+      "func": "case_dispatch_array",
+      "callee": "sink_consume_m3",
+      "arg_idx": 0
+    },
+    {
+      "id": "case_reverse_callback_caller",
+      "kind": "call_arg",
+      "func": "registered_route_cb",
+      "callee": "sink_consume_m3",
+      "arg_idx": 0
+    }
+  ]
+}

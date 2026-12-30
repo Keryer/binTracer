@@ -8,6 +8,13 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from bintracer import compat
 from bintracer.anchor import parse_ea, resolve_anchor
 from bintracer.compat import IN_IDA
+from bintracer.core.icall import (
+    FunctionTableIndex,
+    IndirectCallerSite,
+    StaticICallCandidate,
+    StaticICallResult,
+    inspect_icall_dispatch,
+)
 from bintracer.core.intra_backward import IntraBackwardTracer, TraceConfig
 from bintracer.core.oracle import (
     GuardedOracle,
@@ -99,11 +106,14 @@ class InterTraceConfig:
     max_callers_per_func: int = 8
     max_global_writers: int = 6
     max_total_nodes: int = 500
+    max_icall_targets: int = 8
     intra_config: TraceConfig = field(default_factory=TraceConfig)
     expand_callers: bool = True
     expand_callees: bool = True
     expand_outparams: bool = True
     expand_globals: bool = True
+    resolve_icalls_statically: bool = True
+    expand_callback_callers: bool = True
     use_oracle: bool = True
 
 
@@ -129,6 +139,13 @@ class InterProceduralTracer:
         intra_tracer: Optional[IntraBackwardTracer] = None,
         intra_runner: Optional[Callable[..., List[TraceNode]]] = None,
         caller_finder: Optional[Callable[[int], List[Tuple[int, int]]]] = None,
+        callback_finder: Optional[
+            Callable[[int], List[IndirectCallerSite]]
+        ] = None,
+        table_index: Optional[FunctionTableIndex] = None,
+        dispatch_inspector: Optional[
+            Callable[[int, int], Optional[Tuple[int, int, int]]]
+        ] = None,
         global_writer_finder: Optional[Callable[[int], List[Tuple[int, bool]]]] = None,
         context_builder: Optional[
             Callable[[TraceNode, ObstacleKind], ObstacleContext]
@@ -152,8 +169,12 @@ class InterProceduralTracer:
 
         self._intra_runner = intra_runner
         self._caller_finder = caller_finder
+        self._callback_finder = callback_finder
+        self._table_index = table_index
+        self._dispatch_inspector = dispatch_inspector
         self._global_writer_finder = global_writer_finder
         self._context_builder = context_builder
+        self._active_icall_resolutions: Set[Tuple[int, int]] = set()
 
     def trace(self, query: Dict[str, Any]) -> TraceGraph:
         """Execute a context-sensitive inter-procedural backward trace."""
@@ -203,11 +224,14 @@ class InterProceduralTracer:
             max_total_nodes=max(
                 self.config.max_total_nodes, len(graph.nodes) + 200
             ),
+            max_icall_targets=self.config.max_icall_targets,
             intra_config=self.config.intra_config,
             expand_callers=self.config.expand_callers,
             expand_callees=self.config.expand_callees,
             expand_outparams=self.config.expand_outparams,
             expand_globals=self.config.expand_globals,
+            resolve_icalls_statically=self.config.resolve_icalls_statically,
+            expand_callback_callers=self.config.expand_callback_callers,
             use_oracle=self.config.use_oracle,
         )
         hops = self._run_worklist(graph, [(node, stack, 0)], eff_config)
@@ -244,7 +268,7 @@ class InterProceduralTracer:
             pass
 
         out_params: List[OutParamRule] = []
-        arg_lvars = [lv for lv in cf.lvars if lv.is_arg_var()]
+        arg_lvars = [lv for lv in cf.lvars if compat.is_arg_lvar(lv)]
         for aidx, lv in enumerate(arg_lvars):
             try:
                 is_ptr = bool(lv.type().is_ptr())
@@ -310,6 +334,9 @@ class InterProceduralTracer:
             max_total_nodes=int(
                 query.get("max_total_nodes", self.config.max_total_nodes)
             ),
+            max_icall_targets=int(
+                query.get("max_icall_targets", self.config.max_icall_targets)
+            ),
             intra_config=self.config.intra_config,
             expand_callers=bool(
                 query.get("expand_callers", self.config.expand_callers)
@@ -322,6 +349,18 @@ class InterProceduralTracer:
             ),
             expand_globals=bool(
                 query.get("expand_globals", self.config.expand_globals)
+            ),
+            resolve_icalls_statically=bool(
+                query.get(
+                    "resolve_icalls_statically",
+                    self.config.resolve_icalls_statically,
+                )
+            ),
+            expand_callback_callers=bool(
+                query.get(
+                    "expand_callback_callers",
+                    self.config.expand_callback_callers,
+                )
             ),
             use_oracle=bool(query.get("use_oracle", self.config.use_oracle)),
         )
@@ -368,6 +407,20 @@ class InterProceduralTracer:
             return self.ctx.get_callers(func_ea)
         return []
 
+    def _find_callback_callers(self, func_ea: int) -> List[IndirectCallerSite]:
+        if self._callback_finder is not None:
+            return self._callback_finder(func_ea)
+        if self.ctx is not None:
+            return self.ctx.get_callback_index().find_indirect_callers(func_ea)
+        return []
+
+    def _get_table_index(self) -> Optional[FunctionTableIndex]:
+        if self._table_index is not None:
+            return self._table_index
+        if self.ctx is not None:
+            return self.ctx.get_table_index()
+        return None
+
     def _find_global_writers(self, global_ea: int) -> List[Tuple[int, bool]]:
         if self._global_writer_finder is not None:
             return self._global_writer_finder(global_ea)
@@ -412,6 +465,7 @@ class InterProceduralTracer:
                 "args": node.metadata.get("args", []),
                 "call_kind": node.metadata.get("call_kind"),
                 "matched_args": node.metadata.get("matched_args", []),
+                "static_candidates": node.metadata.get("static_candidates", []),
             },
         )
 
@@ -470,7 +524,11 @@ class InterProceduralTracer:
                 if self._expand_global(leaf, stack, depth, cfg, graph, worklist):
                     hops_performed += 1
             elif term == TerminationReason.UNRESOLVED_INDIRECT_CALL:
-                if cfg.use_oracle and self._resolve_icall_oracle(
+                if cfg.resolve_icalls_statically and self._resolve_icall_static(
+                    leaf, stack, depth, cfg, graph, worklist
+                ):
+                    hops_performed += 1
+                elif cfg.use_oracle and self._resolve_icall_oracle(
                     leaf, stack, depth, cfg, graph, worklist
                 ):
                     hops_performed += 1
@@ -550,13 +608,30 @@ class InterProceduralTracer:
             return False
 
         callers = self._find_callers(leaf.func_ea)
-        if not callers:
+        cb_sites: List[IndirectCallerSite] = (
+            self._find_callback_callers(leaf.func_ea)
+            if cfg.expand_callback_callers
+            else []
+        )
+        if not callers and not cb_sites:
             return False
+
+        direct_set: Set[Tuple[int, int]] = set(callers)
+        filtered_cb_sites = [
+            s
+            for s in cb_sites
+            if (s.caller_func_ea, s.call_ea) not in direct_set
+        ]
+
         if len(callers) > cfg.max_callers_per_func:
             graph.warnings.append(
                 f"Capped callers of {leaf.func_name} from {len(callers)} to {cfg.max_callers_per_func}"
             )
             callers = callers[: cfg.max_callers_per_func]
+
+        rem_slots = max(0, cfg.max_callers_per_func - len(callers))
+        if len(filtered_cb_sites) > max(1, rem_slots):
+            filtered_cb_sites = filtered_cb_sites[: max(1, rem_slots)]
 
         expanded_any = False
         for caller_ea, call_ea in callers:
@@ -586,6 +661,47 @@ class InterProceduralTracer:
             except Exception as exc:
                 graph.warnings.append(
                     f"Caller expansion {hex(caller_ea)}@{hex(call_ea)} failed: {exc}"
+                )
+
+        for site in filtered_cb_sites:
+            q = {
+                "kind": "call_arg",
+                "func_ea": site.caller_func_ea,
+                "call_ea": site.call_ea,
+                "arg_idx": int(arg_idx),
+            }
+            if is_deref:
+                q["deref_offset"] = 0 if field_off is None else int(field_off)
+                q["deref_size"] = field_size
+            next_stack = CallStack()
+            if site.wrapper_frame is not None:
+                outer_caller, outer_call, wrap_ea = site.wrapper_frame
+                next_stack = next_stack.push(
+                    CallFrame(
+                        caller_ea=outer_caller,
+                        call_ea=outer_call,
+                        call_node_id=leaf.node_id,
+                        callee_ea=wrap_ea,
+                    )
+                )
+            try:
+                new_leaves = self._run_intra(
+                    query=q,
+                    graph=graph,
+                    parent_node_id=leaf.node_id,
+                    parent_relation=EdgeRelation.CALL_ARG,
+                    parent_provenance=site.provenance,
+                    parent_confidence=site.confidence,
+                    max_total_nodes=cfg.max_total_nodes,
+                )
+                if new_leaves:
+                    expanded_any = True
+                    leaf.metadata["callback_resolution"] = site.resolution_kind
+                    for nl in new_leaves:
+                        worklist.append((nl, next_stack, depth + 1))
+            except Exception as exc:
+                graph.warnings.append(
+                    f"Callback caller expansion {hex(site.caller_func_ea)}@{hex(site.call_ea)} failed: {exc}"
                 )
 
         if expanded_any:
@@ -760,6 +876,568 @@ class InterProceduralTracer:
         if expanded_any:
             leaf.termination_reason = None
         return expanded_any
+
+    def _collect_static_icall_candidates(
+        self,
+        leaf: TraceNode,
+        stack: CallStack,
+        call_ea: int,
+        cfg: InterTraceConfig,
+    ) -> StaticICallResult:
+        """Run the 3-stage static icall waterfall (slice -> two-level table -> dispatch)."""
+        found: List[StaticICallCandidate] = []
+        seen_eas: Set[int] = set()
+
+        def _push_cand(cand: StaticICallCandidate) -> None:
+            if cand.target_ea not in seen_eas:
+                seen_eas.add(cand.target_ea)
+                found.append(cand)
+
+        sub_cfg = InterTraceConfig(
+            max_depth=min(3, max(2, cfg.max_depth)),
+            max_callers_per_func=cfg.max_callers_per_func,
+            max_global_writers=cfg.max_global_writers,
+            max_total_nodes=64,
+            max_icall_targets=cfg.max_icall_targets,
+            intra_config=TraceConfig(
+                max_nodes=48, max_steps=300, extract_guards=False
+            ),
+            expand_callers=cfg.expand_callers,
+            expand_callees=cfg.expand_callees,
+            expand_outparams=cfg.expand_outparams,
+            expand_globals=cfg.expand_globals,
+            resolve_icalls_statically=True,
+            expand_callback_callers=cfg.expand_callback_callers,
+            use_oracle=False,
+        )
+
+        # Stage 1: Self-bootstrapping `call_target` slice (context-sensitive via `stack`)
+        sub_graph = TraceGraph()
+        try:
+            s1_leaves = self._run_intra(
+                query={
+                    "kind": "call_target",
+                    "func_ea": leaf.func_ea,
+                    "call_ea": call_ea,
+                },
+                graph=sub_graph,
+                parent_node_id=None,
+                parent_relation=EdgeRelation.DATA_DEP,
+                parent_provenance=Provenance.STATIC_EXACT,
+                parent_confidence=1.0,
+                max_total_nodes=sub_cfg.max_total_nodes,
+            )
+            if s1_leaves:
+                self._run_worklist(
+                    sub_graph, [(sl, stack, 0) for sl in s1_leaves], sub_cfg
+                )
+        except Exception:
+            pass
+
+        s1_raw: List[Tuple[int, str, bool]] = []
+        s1_open = False
+        for sl in sub_graph.leaf_nodes():
+            fp_hex = sl.metadata.get("func_ptr_ea")
+            if isinstance(fp_hex, str) and fp_hex.startswith("0x"):
+                s1_raw.append(
+                    (
+                        int(fp_hex, 16),
+                        str(sl.metadata.get("func_ptr_name") or f"sub_{int(fp_hex, 16):x}"),
+                        bool(sl.metadata.get("is_external", False)),
+                    )
+                )
+            elif not (
+                sl.termination_reason == TerminationReason.CONSTANT
+                and sl.metadata.get("value") == 0
+            ):
+                s1_open = True
+
+        # Also incorporate any intra-procedural candidates already captured on `leaf`.
+        if not s1_raw:
+            for item in leaf.metadata.get("static_candidates", []) or []:
+                if isinstance(item, dict) and isinstance(item.get("ea"), str):
+                    try:
+                        s1_raw.append(
+                            (
+                                int(item["ea"], 16),
+                                str(item.get("name") or item["ea"]),
+                                bool(item.get("is_external", False)),
+                            )
+                        )
+                    except ValueError:
+                        continue
+
+        is_exact_s1 = len(s1_raw) == 1 and not s1_open
+        for tea, tname, t_ext in s1_raw:
+            _push_cand(
+                StaticICallCandidate(
+                    target_ea=tea,
+                    target_name=tname,
+                    is_external=t_ext,
+                    provenance=(
+                        Provenance.STATIC_EXACT
+                        if is_exact_s1
+                        else Provenance.STATIC_MAY_ALIAS
+                    ),
+                    confidence=1.0 if is_exact_s1 else 0.85,
+                    resolution_kind="backward_slice",
+                )
+            )
+
+        tbl_idx = self._get_table_index()
+
+        # Stage 2: Two-level vtable / `ops` struct table dereference `*(*(base) + slot_off)`
+        if not found and tbl_idx is not None:
+            peel_graph = TraceGraph()
+            peel_ok = False
+            try:
+                p_leaves = self._run_intra(
+                    query={
+                        "kind": "call_target",
+                        "func_ea": leaf.func_ea,
+                        "call_ea": call_ea,
+                        "peel_outer_load": True,
+                    },
+                    graph=peel_graph,
+                    parent_node_id=None,
+                    parent_relation=EdgeRelation.DATA_DEP,
+                    parent_provenance=Provenance.STATIC_EXACT,
+                    parent_confidence=1.0,
+                    max_total_nodes=sub_cfg.max_total_nodes,
+                )
+                peel_ok = bool(peel_graph.nodes)
+                if p_leaves:
+                    self._run_worklist(
+                        peel_graph, [(pl, stack, 0) for pl in p_leaves], sub_cfg
+                    )
+            except Exception:
+                peel_ok = False
+
+            if peel_ok and peel_graph.root_id in peel_graph.nodes:
+                root_meta = peel_graph.nodes[peel_graph.root_id].metadata
+                slot_off = int(root_meta.get("slot_offset", 0) or 0)
+                udt_hint = str(root_meta.get("udt_hint") or "")
+                table_eas: List[int] = []
+                p_open = False
+                for pl in peel_graph.leaf_nodes():
+                    gp_hex = pl.metadata.get("global_ptr_ea")
+                    if isinstance(gp_hex, str) and gp_hex.startswith("0x"):
+                        gea = int(gp_hex, 16)
+                        if gea not in table_eas:
+                            table_eas.append(gea)
+                    elif not (
+                        pl.termination_reason == TerminationReason.CONSTANT
+                        and pl.metadata.get("value") == 0
+                    ):
+                        p_open = True
+
+                exact_tbl = len(table_eas) == 1 and not p_open
+                for tea_base in table_eas:
+                    slot_hit = tbl_idx.resolve_table_slot(tea_base, slot_off)
+                    if slot_hit is not None:
+                        fn_ea, fn_name, fn_ext = slot_hit
+                        _push_cand(
+                            StaticICallCandidate(
+                                target_ea=fn_ea,
+                                target_name=fn_name,
+                                is_external=fn_ext,
+                                provenance=(
+                                    Provenance.STATIC_EXACT
+                                    if exact_tbl
+                                    else Provenance.STATIC_MAY_ALIAS
+                                ),
+                                confidence=1.0 if exact_tbl else 0.85,
+                                resolution_kind="vtable_dataflow",
+                                note=f"table {hex(tea_base)}+0x{slot_off:x}",
+                            )
+                        )
+
+                # Stage 2b: Heuristic UDT/slot table match if constructor wasn't in slice
+                if not found:
+                    for hcand in tbl_idx.match_tables_by_slot(
+                        slot_offset=slot_off, type_hint=udt_hint
+                    ):
+                        _push_cand(hcand)
+
+        # Stage 3: Bounded dynamic dispatch array `g_handlers[idx]` / `g_routes[i].fn`
+        if not found and tbl_idx is not None:
+            disp = (
+                self._dispatch_inspector(leaf.func_ea, call_ea)
+                if self._dispatch_inspector is not None
+                else inspect_icall_dispatch(self.ctx, leaf.func_ea, call_ea)
+            )
+            if disp is not None:
+                gbase, stride, foff = disp
+                for dcand in tbl_idx.enumerate_dispatch_table(
+                    base_ea=gbase, stride=stride, field_offset=foff
+                ):
+                    _push_cand(dcand)
+
+        limit = max(1, int(cfg.max_icall_targets))
+        if len(found) > limit:
+            return StaticICallResult(
+                candidates=found[:limit],
+                overflow_candidates=found,
+                truncated=True,
+            )
+        return StaticICallResult(candidates=found, truncated=False)
+
+    def _expand_icall_candidates(
+        self,
+        leaf: TraceNode,
+        stack: CallStack,
+        depth: int,
+        call_ea: int,
+        candidates: List[StaticICallCandidate],
+        cfg: InterTraceConfig,
+        graph: TraceGraph,
+        worklist: List[Tuple[TraceNode, CallStack, int]],
+    ) -> bool:
+        """Stitch resolved indirect-call targets (summaries or callees) into `graph`."""
+        call_kind = str(leaf.metadata.get("call_kind") or "ret")
+        expanded_any = False
+
+        for cand in candidates:
+            target_ea = cand.target_ea
+            tname = cand.target_name
+            if stack.contains_callee(target_ea):
+                continue
+
+            summary = self.summaries.lookup(tname)
+            bmeta: Dict[str, Any] = {
+                "callee": tname,
+                "callee_ea": hex(target_ea),
+                "icall_resolution": cand.resolution_kind,
+            }
+            if cand.table_index is not None:
+                bmeta["table_index"] = cand.table_index
+            if cand.note:
+                bmeta["note"] = cand.note
+
+            # Check registered FunctionSummary (e.g. function pointer to `getenv` / `memcpy`)
+            if summary is not None:
+                if call_kind == "ret":
+                    if summary.ret_is_source:
+                        snode = graph.add_node(
+                            kind=NodeKind.TAINT_SOURCE,
+                            func_ea=leaf.func_ea,
+                            func_name=leaf.func_name,
+                            insn_ea=leaf.insn_ea,
+                            pseudocode_line=leaf.pseudocode_line,
+                            pseudocode=leaf.pseudocode,
+                            micro_op=leaf.micro_op,
+                            location=f"icall -> {tname}()",
+                            provenance=cand.provenance,
+                            confidence=cand.confidence,
+                            termination_reason=TerminationReason.TAINT_SOURCE,
+                            metadata=bmeta,
+                        )
+                        graph.add_edge(
+                            snode.node_id,
+                            leaf.node_id,
+                            EdgeRelation.ICALL_TARGET,
+                            provenance=cand.provenance,
+                            confidence=cand.confidence,
+                        )
+                        expanded_any = True
+                        continue
+                    if summary.ret_deps:
+                        bridge = graph.add_node(
+                            kind=NodeKind.SUMMARY_PROPAGATION,
+                            func_ea=leaf.func_ea,
+                            func_name=leaf.func_name,
+                            insn_ea=leaf.insn_ea,
+                            pseudocode_line=leaf.pseudocode_line,
+                            pseudocode=leaf.pseudocode,
+                            micro_op="static_icall_summary",
+                            location=f"icall -> {tname}()",
+                            provenance=cand.provenance,
+                            confidence=cand.confidence,
+                            metadata=bmeta,
+                        )
+                        graph.add_edge(
+                            bridge.node_id,
+                            leaf.node_id,
+                            EdgeRelation.ICALL_TARGET,
+                            provenance=cand.provenance,
+                            confidence=cand.confidence,
+                        )
+                        for dep_idx in summary.ret_deps:
+                            try:
+                                new_leaves = self._run_intra(
+                                    query={
+                                        "kind": "call_arg",
+                                        "func_ea": leaf.func_ea,
+                                        "call_ea": call_ea,
+                                        "arg_idx": int(dep_idx),
+                                    },
+                                    graph=graph,
+                                    parent_node_id=bridge.node_id,
+                                    parent_relation=EdgeRelation.SUMMARY,
+                                    parent_provenance=cand.provenance,
+                                    parent_confidence=cand.confidence,
+                                    max_total_nodes=cfg.max_total_nodes,
+                                )
+                                if new_leaves:
+                                    expanded_any = True
+                                    for nl in new_leaves:
+                                        worklist.append((nl, stack, depth + 1))
+                            except Exception:
+                                pass
+                        continue
+                else:
+                    matched_args = set(leaf.metadata.get("matched_args", []))
+                    rmap = {r.dst_arg: r for r in summary.out_params}
+                    handled_sum = False
+                    for darg in matched_args:
+                        rule = rmap.get(int(darg))
+                        if rule is None:
+                            continue
+                        if rule.is_source:
+                            snode = graph.add_node(
+                                kind=NodeKind.TAINT_SOURCE,
+                                func_ea=leaf.func_ea,
+                                func_name=leaf.func_name,
+                                insn_ea=leaf.insn_ea,
+                                pseudocode_line=leaf.pseudocode_line,
+                                pseudocode=leaf.pseudocode,
+                                micro_op=leaf.micro_op,
+                                location=f"icall -> {tname}.arg[{darg}]",
+                                provenance=cand.provenance,
+                                confidence=cand.confidence,
+                                termination_reason=TerminationReason.TAINT_SOURCE,
+                                metadata=bmeta,
+                            )
+                            graph.add_edge(
+                                snode.node_id,
+                                leaf.node_id,
+                                EdgeRelation.ICALL_TARGET,
+                                provenance=cand.provenance,
+                                confidence=cand.confidence,
+                            )
+                            expanded_any = True
+                            handled_sum = True
+                        elif rule.src_args:
+                            bridge = graph.add_node(
+                                kind=NodeKind.SUMMARY_PROPAGATION,
+                                func_ea=leaf.func_ea,
+                                func_name=leaf.func_name,
+                                insn_ea=leaf.insn_ea,
+                                pseudocode_line=leaf.pseudocode_line,
+                                pseudocode=leaf.pseudocode,
+                                micro_op="static_icall_summary",
+                                location=f"icall -> {tname}.arg[{darg}]",
+                                provenance=cand.provenance,
+                                confidence=cand.confidence,
+                                metadata=bmeta,
+                            )
+                            graph.add_edge(
+                                bridge.node_id,
+                                leaf.node_id,
+                                EdgeRelation.ICALL_TARGET,
+                                provenance=cand.provenance,
+                                confidence=cand.confidence,
+                            )
+                            for sidx in rule.src_args:
+                                q_op: Dict[str, Any] = {
+                                    "kind": "call_arg",
+                                    "func_ea": leaf.func_ea,
+                                    "call_ea": call_ea,
+                                    "arg_idx": int(sidx),
+                                }
+                                if rule.src_is_deref:
+                                    q_op["deref_offset"] = 0
+                                try:
+                                    new_leaves = self._run_intra(
+                                        query=q_op,
+                                        graph=graph,
+                                        parent_node_id=bridge.node_id,
+                                        parent_relation=EdgeRelation.SUMMARY,
+                                        parent_provenance=cand.provenance,
+                                        parent_confidence=cand.confidence,
+                                        max_total_nodes=cfg.max_total_nodes,
+                                    )
+                                    if new_leaves:
+                                        expanded_any = True
+                                        handled_sum = True
+                                        for nl in new_leaves:
+                                            worklist.append((nl, stack, depth + 1))
+                                except Exception:
+                                    pass
+                    if handled_sum:
+                        continue
+
+            if cand.is_external:
+                opq = graph.add_node(
+                    kind=NodeKind.OPAQUE_CALL,
+                    func_ea=leaf.func_ea,
+                    func_name=leaf.func_name,
+                    insn_ea=leaf.insn_ea,
+                    pseudocode_line=leaf.pseudocode_line,
+                    pseudocode=leaf.pseudocode,
+                    micro_op="static_icall_external",
+                    location=f"icall -> {tname}()",
+                    provenance=cand.provenance,
+                    confidence=cand.confidence,
+                    termination_reason=TerminationReason.OPAQUE_CALL,
+                    metadata={**dict(leaf.metadata), **bmeta},
+                )
+                graph.add_edge(
+                    opq.node_id,
+                    leaf.node_id,
+                    EdgeRelation.ICALL_TARGET,
+                    provenance=cand.provenance,
+                    confidence=cand.confidence,
+                )
+                expanded_any = True
+                worklist.append((opq, stack, depth + 1))
+                continue
+
+            bridge = graph.add_node(
+                kind=(
+                    NodeKind.CALL_OUTPARAM
+                    if call_kind == "outparam"
+                    else NodeKind.CALL_RET
+                ),
+                func_ea=target_ea,
+                func_name=tname,
+                insn_ea=target_ea,
+                pseudocode_line=None,
+                pseudocode="",
+                micro_op="static_icall_target",
+                location=f"icall -> {tname}()",
+                provenance=cand.provenance,
+                confidence=cand.confidence,
+                metadata=bmeta,
+            )
+            graph.add_edge(
+                bridge.node_id,
+                leaf.node_id,
+                EdgeRelation.ICALL_TARGET,
+                provenance=cand.provenance,
+                confidence=cand.confidence,
+            )
+
+            new_stack = stack.push(
+                CallFrame(
+                    caller_ea=leaf.func_ea,
+                    call_ea=call_ea,
+                    call_node_id=bridge.node_id,
+                    callee_ea=target_ea,
+                )
+            )
+
+            if call_kind == "outparam":
+                matched_args = leaf.metadata.get("matched_args", [0])
+                out_off = leaf.metadata.get("out_offset", 0)
+                out_sz = int(leaf.metadata.get("out_size") or 0)
+                for aidx in matched_args:
+                    q = {
+                        "kind": "out_param",
+                        "func_ea": target_ea,
+                        "arg_idx": int(aidx),
+                        "field_offset": 0 if out_off is None else int(out_off),
+                        "field_size": out_sz,
+                    }
+                    try:
+                        new_leaves = self._run_intra(
+                            query=q,
+                            graph=graph,
+                            parent_node_id=bridge.node_id,
+                            parent_relation=EdgeRelation.OUT_PARAM,
+                            parent_provenance=cand.provenance,
+                            parent_confidence=cand.confidence,
+                            max_total_nodes=cfg.max_total_nodes,
+                        )
+                        if new_leaves:
+                            expanded_any = True
+                            for nl in new_leaves:
+                                worklist.append((nl, new_stack, depth + 1))
+                    except Exception as exc:
+                        graph.warnings.append(
+                            f"Static icall out_param {tname} failed: {exc}"
+                        )
+            else:
+                try:
+                    new_leaves = self._run_intra(
+                        query={"kind": "return", "func_ea": target_ea},
+                        graph=graph,
+                        parent_node_id=bridge.node_id,
+                        parent_relation=EdgeRelation.CALL_RET,
+                        parent_provenance=cand.provenance,
+                        parent_confidence=cand.confidence,
+                        max_total_nodes=cfg.max_total_nodes,
+                    )
+                    if new_leaves:
+                        expanded_any = True
+                        for nl in new_leaves:
+                            worklist.append((nl, new_stack, depth + 1))
+                except Exception as exc:
+                    graph.warnings.append(
+                        f"Static icall return {tname} failed: {exc}"
+                    )
+
+        if expanded_any:
+            leaf.termination_reason = None
+        return expanded_any
+
+    def _resolve_icall_static(
+        self,
+        leaf: TraceNode,
+        stack: CallStack,
+        depth: int,
+        cfg: InterTraceConfig,
+        graph: TraceGraph,
+        worklist: List[Tuple[TraceNode, CallStack, int]],
+    ) -> bool:
+        if depth >= cfg.max_depth:
+            self._mark_max_depth(leaf, stack)
+            return False
+
+        call_ea = int(
+            parse_ea(leaf.metadata.get("call_ea"))
+            or leaf.insn_ea
+            or leaf.func_ea
+        )
+        icall_key = (int(leaf.func_ea), call_ea)
+        if icall_key in self._active_icall_resolutions:
+            return False
+
+        self._active_icall_resolutions.add(icall_key)
+        try:
+            res = self._collect_static_icall_candidates(
+                leaf=leaf, stack=stack, call_ea=call_ea, cfg=cfg
+            )
+        finally:
+            self._active_icall_resolutions.discard(icall_key)
+
+        if not res.candidates:
+            return False
+
+        if res.truncated:
+            all_hints = [c.to_hint_dict() for c in res.overflow_candidates]
+            leaf.metadata["static_candidates"] = all_hints
+            has_real_oracle = cfg.use_oracle and not isinstance(
+                self.oracle.inner, NullOracle
+            )
+            if has_real_oracle:
+                # Delegate oversized candidate table to GuardedOracle with verified IDB hints.
+                return False
+            graph.warnings.append(
+                f"Capped static icall targets at {hex(call_ea)} from "
+                f"{len(res.overflow_candidates)} to {len(res.candidates)}"
+            )
+
+        return self._expand_icall_candidates(
+            leaf=leaf,
+            stack=stack,
+            depth=depth,
+            call_ea=call_ea,
+            candidates=res.candidates,
+            cfg=cfg,
+            graph=graph,
+            worklist=worklist,
+        )
 
     def _resolve_icall_oracle(
         self,

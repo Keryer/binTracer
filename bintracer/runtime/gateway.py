@@ -34,10 +34,10 @@ _WORKER_SCRIPT = Path(__file__).resolve().parent / "idat_worker.py"
 
 
 def find_idat_binary(explicit: Optional[str] = None) -> str:
-    """Locate `idat` (IDA 9.x) or `idat64` (IDA 8.x)."""
+    """Locate `idat64` (IDA 8.x x64) or `idat` (IDA 9.x)."""
     if explicit:
         return explicit
-    for candidate in ("idat", "idat64"):
+    for candidate in ("idat64", "idat"):
         found = shutil.which(candidate)
         if found:
             return found

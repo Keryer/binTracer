@@ -10,10 +10,11 @@ from bintracer.anchor import (
     AnchorPoint,
     describe_callee_mop,
     find_calls_in_insn,
+    get_call_target_mop,
     resolve_anchor,
 )
 from bintracer.compat import BADADDR, IN_IDA, ida_funcs, ida_hexrays
-from bintracer.core.alias import AddressExpr, AliasIndex, iter_insn_mops
+from bintracer.core.alias import AddressExpr, AliasIndex, _signed_const, iter_insn_mops
 from bintracer.core.state import (
     BaseExpr,
     BaseKind,
@@ -168,6 +169,57 @@ class IntraBackwardTracer:
         self.ctx = ctx or DecompileCache()
         self.summaries = summaries or SummaryRegistry()
         self.config = config or TraceConfig()
+        self._resolving_icall_depth: int = 0
+
+    def _try_resolve_func_ptr(
+        self, cand_ea: Optional[int]
+    ) -> Optional[Tuple[int, str, bool]]:
+        if cand_ea is None:
+            return None
+        code_ea = compat.resolve_code_ptr_ea(int(cand_ea))
+        if code_ea is None:
+            return None
+        return self.ctx.resolve_callee(code_ea)
+
+    def _func_ptr_meta(
+        self, cand_ea: Optional[int]
+    ) -> Optional[Dict[str, Any]]:
+        fp = self._try_resolve_func_ptr(cand_ea)
+        if fp is None:
+            return None
+        rea, rname, is_ext = fp
+        return {
+            "func_ptr_ea": hex(rea),
+            "func_ptr_name": rname,
+            "is_external": is_ext,
+        }
+
+    @staticmethod
+    def _try_const_global_add_sub(op: int, lhs: Any, rhs: Any) -> Optional[int]:
+        """Match `&global_sym +/- const_off` (e.g. `&_ZTV7Derived + 0x10`)."""
+        if not IN_IDA or lhs is None or rhs is None:
+            return None
+        if op not in (ida_hexrays.m_add, ida_hexrays.m_sub):
+            return None
+        is_sub = op == ida_hexrays.m_sub
+        if (
+            lhs.t == ida_hexrays.mop_a
+            and lhs.a is not None
+            and lhs.a.t == ida_hexrays.mop_v
+            and rhs.t == ida_hexrays.mop_n
+        ):
+            delta = _signed_const(int(rhs.nnn.value), int(getattr(rhs, "size", 0) or 0))
+            return int(lhs.a.g) + (-delta if is_sub else delta)
+        if (
+            not is_sub
+            and rhs.t == ida_hexrays.mop_a
+            and rhs.a is not None
+            and rhs.a.t == ida_hexrays.mop_v
+            and lhs.t == ida_hexrays.mop_n
+        ):
+            delta = _signed_const(int(lhs.nnn.value), int(getattr(lhs, "size", 0) or 0))
+            return int(rhs.a.g) + delta
+        return None
 
     def trace(self, query: Dict[str, Any]) -> TraceGraph:
         """Execute an intra-procedural backward trace for `query`."""
@@ -478,6 +530,9 @@ class IntraBackwardTracer:
 
         work: List[_WorkItem] = []
         if anchor.initial_mop is not None:
+            allow_deref = bool(
+                (anchor.metadata or {}).get("allow_addrof_deref", True)
+            )
             self._enqueue_mop_sources(
                 cf=cf,
                 alias=alias,
@@ -491,7 +546,7 @@ class IntraBackwardTracer:
                 guards=guards,
                 worklist=work,
                 graph=graph,
-                allow_addrof_deref=True,
+                allow_addrof_deref=allow_deref,
             )
         return work
 
@@ -867,6 +922,22 @@ class IntraBackwardTracer:
                 if insn.l.t == ida_hexrays.mop_n
                 else str(insn.l.cstr)
             )
+            extra_meta: Optional[Dict[str, Any]] = None
+            if (
+                insn.l.t == ida_hexrays.mop_n
+                and isinstance(val, int)
+                and val >= 0x100
+                and int(getattr(insn.l, "size", 0) or 0) == compat.get_ptr_size()
+            ):
+                extra_meta = self._func_ptr_meta(val)
+                if (
+                    extra_meta is None
+                    and val >= 0x1000
+                    and IN_IDA
+                    and compat.ida_segment is not None
+                    and compat.ida_segment.getseg(val) is not None
+                ):
+                    extra_meta = {"global_ptr_ea": hex(val)}
             self._emit_constant_leaf(
                 cf,
                 iea,
@@ -879,6 +950,56 @@ class IntraBackwardTracer:
                 relation,
                 guards,
                 graph,
+                extra_meta=extra_meta,
+            )
+            return
+
+        # Function pointer address assignment `p = &func`
+        if (
+            op in _COPY_OPS
+            and insn.l is not None
+            and insn.l.t == ida_hexrays.mop_a
+            and insn.l.a is not None
+            and insn.l.a.t == ida_hexrays.mop_v
+        ):
+            fp_meta = self._func_ptr_meta(int(insn.l.a.g))
+            if fp_meta is not None:
+                self._emit_constant_leaf(
+                    cf,
+                    iea,
+                    pline,
+                    pcode,
+                    _safe_dstr(insn),
+                    target.describe(),
+                    fp_meta["func_ptr_name"] or fp_meta["func_ptr_ea"],
+                    downstream_id,
+                    relation,
+                    guards,
+                    graph,
+                    note="function pointer",
+                    extra_meta=fp_meta,
+                )
+                return
+
+        # Constant global address shift `p = &global_table + 0x10` (e.g. Itanium C++ vtable)
+        shifted_gea = self._try_const_global_add_sub(op, insn.l, insn.r)
+        if shifted_gea is not None:
+            fp_meta = self._func_ptr_meta(shifted_gea)
+            extra = fp_meta if fp_meta is not None else {"global_ptr_ea": hex(shifted_gea)}
+            self._emit_constant_leaf(
+                cf,
+                iea,
+                pline,
+                pcode,
+                _safe_dstr(insn),
+                target.describe(),
+                hex(shifted_gea),
+                downstream_id,
+                relation,
+                guards,
+                graph,
+                note="global pointer offset",
+                extra_meta=extra,
             )
             return
 
@@ -1036,18 +1157,28 @@ class IntraBackwardTracer:
             graph.add_edge(leaf.node_id, downstream_id, EdgeRelation.MEM_LOAD, guards=guards)
             return
 
-        # Constant read-only global load (.rodata / .rdata)
+        # Constant read-only global load (.rodata / .rdata / .data.rel.ro)
         if (
             addr.base.kind == BaseKind.GLOBAL
             and isinstance(addr.base.ident, int)
             and addr.offset is not None
         ):
             eff_ea = addr.base.ident + addr.offset
-            if compat.is_readonly_ea(eff_ea):
-                val = compat.read_uint(eff_ea, load_size)
+            if compat.is_readonly_ea(eff_ea) and not compat.is_executable_ea(eff_ea):
+                eff_sz = (
+                    load_size
+                    if load_size in (1, 2, 4, 8)
+                    else compat.get_ptr_size()
+                )
+                val = compat.read_uint(eff_ea, eff_sz)
                 cstr = compat.read_cstring(eff_ea) if val is None else None
                 if val is not None or cstr is not None:
                     const_val: Any = val if val is not None else cstr
+                    fp_meta = (
+                        self._func_ptr_meta(val)
+                        if (val is not None and eff_sz == compat.get_ptr_size())
+                        else None
+                    )
                     self._emit_constant_leaf(
                         cf=cf,
                         iea=insn_ea,
@@ -1062,6 +1193,7 @@ class IntraBackwardTracer:
                         graph=graph,
                         provenance=Provenance.STATIC_RODATA,
                         note="read-only segment constant",
+                        extra_meta=fp_meta,
                     )
                     return
 
@@ -1161,6 +1293,22 @@ class IntraBackwardTracer:
             if not self.config.include_constants:
                 return
             val: Any = int(mop.nnn.value) if mt == ida_hexrays.mop_n else str(mop.cstr)
+            extra_meta: Optional[Dict[str, Any]] = None
+            if (
+                mt == ida_hexrays.mop_n
+                and isinstance(val, int)
+                and val >= 0x100
+                and int(getattr(mop, "size", 0) or 0) == compat.get_ptr_size()
+            ):
+                extra_meta = self._func_ptr_meta(val)
+                if (
+                    extra_meta is None
+                    and val >= 0x1000
+                    and IN_IDA
+                    and compat.ida_segment is not None
+                    and compat.ida_segment.getseg(val) is not None
+                ):
+                    extra_meta = {"global_ptr_ea": hex(val)}
             self._emit_constant_leaf(
                 cf,
                 insn_ea,
@@ -1173,6 +1321,7 @@ class IntraBackwardTracer:
                 relation,
                 guards,
                 graph,
+                extra_meta=extra_meta,
             )
             return
 
@@ -1180,10 +1329,34 @@ class IntraBackwardTracer:
             gea = int(mop.g)
             gname = compat.get_name_safe(gea) or f"0x{gea:x}"
             gsize = int(getattr(mop, "size", 0) or 0)
-            if compat.is_readonly_ea(gea):
-                cval = compat.read_uint(gea, gsize)
+            fp_meta = self._func_ptr_meta(gea)
+            if fp_meta is not None:
+                self._emit_constant_leaf(
+                    cf,
+                    insn_ea,
+                    pline,
+                    pcode,
+                    _safe_dstr(mop),
+                    gname,
+                    fp_meta["func_ptr_name"] or fp_meta["func_ptr_ea"],
+                    downstream_id,
+                    relation,
+                    guards,
+                    graph,
+                    note="function pointer",
+                    extra_meta=fp_meta,
+                )
+                return
+            if compat.is_readonly_ea(gea) and not compat.is_executable_ea(gea):
+                eff_sz = gsize if gsize in (1, 2, 4, 8) else compat.get_ptr_size()
+                cval = compat.read_uint(gea, eff_sz)
                 cstr = compat.read_cstring(gea) if cval is None else None
                 if cval is not None or cstr is not None:
+                    ro_fp_meta = (
+                        self._func_ptr_meta(cval)
+                        if (cval is not None and eff_sz == compat.get_ptr_size())
+                        else None
+                    )
                     self._emit_constant_leaf(
                         cf,
                         insn_ea,
@@ -1197,6 +1370,7 @@ class IntraBackwardTracer:
                         guards,
                         graph,
                         provenance=Provenance.STATIC_RODATA,
+                        extra_meta=ro_fp_meta,
                     )
                     return
             worklist.append(
@@ -1212,6 +1386,25 @@ class IntraBackwardTracer:
             return
 
         if mt == ida_hexrays.mop_a and mop.a is not None:
+            if mop.a.t == ida_hexrays.mop_v:
+                fp_meta = self._func_ptr_meta(int(mop.a.g))
+                if fp_meta is not None:
+                    self._emit_constant_leaf(
+                        cf,
+                        insn_ea,
+                        pline,
+                        pcode,
+                        _safe_dstr(mop),
+                        _safe_dstr(mop),
+                        fp_meta["func_ptr_name"] or fp_meta["func_ptr_ea"],
+                        downstream_id,
+                        relation,
+                        guards,
+                        graph,
+                        note="function pointer",
+                        extra_meta=fp_meta,
+                    )
+                    return
             addr = alias.resolve_pointer_mop(bserial, mop)
             if allow_addrof_deref and addr is not None:
                 if addr.is_addr_of_local and addr.lvar_idx is not None:
@@ -1265,6 +1458,14 @@ class IntraBackwardTracer:
                     )
                     return
             # Non-deref address-of expression (pointer arithmetic constant/local addr)
+            addr_meta: Optional[Dict[str, Any]] = None
+            if (
+                addr is not None
+                and addr.base.kind == BaseKind.GLOBAL
+                and isinstance(addr.base.ident, int)
+                and addr.offset is not None
+            ):
+                addr_meta = {"global_ptr_ea": hex(addr.base.ident + addr.offset)}
             self._emit_constant_leaf(
                 cf,
                 insn_ea,
@@ -1278,6 +1479,7 @@ class IntraBackwardTracer:
                 guards,
                 graph,
                 note="address-of expression",
+                extra_meta=addr_meta,
             )
             return
 
@@ -1336,6 +1538,32 @@ class IntraBackwardTracer:
                     guards=guards,
                     worklist=worklist,
                     graph=graph,
+                )
+                return
+            shifted_sub_gea = self._try_const_global_add_sub(
+                sub.opcode, sub.l, sub.r
+            )
+            if shifted_sub_gea is not None:
+                fp_meta = self._func_ptr_meta(shifted_sub_gea)
+                extra = (
+                    fp_meta
+                    if fp_meta is not None
+                    else {"global_ptr_ea": hex(shifted_sub_gea)}
+                )
+                self._emit_constant_leaf(
+                    cf,
+                    insn_ea,
+                    pline,
+                    pcode,
+                    _safe_dstr(sub),
+                    _safe_dstr(mop),
+                    hex(shifted_sub_gea),
+                    downstream_id,
+                    relation,
+                    guards,
+                    graph,
+                    note="global pointer offset",
+                    extra_meta=extra,
                 )
                 return
             if (
@@ -1403,6 +1631,7 @@ class IntraBackwardTracer:
         graph: TraceGraph,
         provenance: Provenance = Provenance.STATIC_EXACT,
         note: str = "",
+        extra_meta: Optional[Dict[str, Any]] = None,
     ) -> None:
         if not self.config.include_constants:
             return
@@ -1411,6 +1640,8 @@ class IntraBackwardTracer:
             meta["hex"] = hex(value)
         if note:
             meta["note"] = note
+        if extra_meta:
+            meta.update(extra_meta)
         leaf = graph.add_node(
             kind=NodeKind.CONSTANT,
             func_ea=cf.func_ea,
@@ -1432,28 +1663,199 @@ class IntraBackwardTracer:
             guards=guards,
         )
 
+    def _eval_rodata_mempath(
+        self, mp: MemPathTarget, depth: int = 0
+    ) -> Optional[int]:
+        """Recursively read a pointer chain stored across read-only/RELRO tables."""
+        if depth > 3 or mp.offset is None:
+            return None
+        if mp.base.kind == BaseKind.GLOBAL and isinstance(mp.base.ident, int):
+            slot_ea = mp.base.ident + mp.offset
+            if not compat.is_readonly_ea(slot_ea) or compat.is_executable_ea(slot_ea):
+                return None
+            return compat.read_ptr(slot_ea)
+        if mp.base.kind == BaseKind.DEREF and isinstance(
+            mp.base.ident, MemPathTarget
+        ):
+            base_ptr = self._eval_rodata_mempath(mp.base.ident, depth + 1)
+            if base_ptr is None or base_ptr == 0 or base_ptr == BADADDR:
+                return None
+            slot_ea = base_ptr + mp.offset
+            if not compat.is_readonly_ea(slot_ea) or compat.is_executable_ea(slot_ea):
+                return None
+            return compat.read_ptr(slot_ea)
+        return None
+
+    def _try_resolve_rodata_icall(
+        self, addr: Optional[AddressExpr]
+    ) -> Optional[Tuple[int, str, bool]]:
+        if addr is None:
+            return None
+        if (
+            addr.base.kind == BaseKind.GLOBAL
+            and isinstance(addr.base.ident, int)
+            and addr.offset is not None
+        ):
+            slot_ea = addr.base.ident + addr.offset
+            # Direct function symbol or read-only pointer slot
+            fp = self._try_resolve_func_ptr(slot_ea)
+            if fp is not None:
+                return fp
+            return self.ctx.try_resolve_static_icall_target(slot_ea)
+        if (
+            addr.base.kind == BaseKind.DEREF
+            and isinstance(addr.base.ident, MemPathTarget)
+            and addr.offset == 0
+        ):
+            val = self._eval_rodata_mempath(addr.base.ident)
+            return self._try_resolve_func_ptr(val)
+        return None
+
+    def _try_intra_slice_icall(
+        self,
+        cf: CachedFunction,
+        blk: Any,
+        top_insn: Any,
+        call_insn: Any,
+    ) -> Tuple[List[Tuple[int, str, bool]], bool]:
+        """Slice `get_call_target_mop(call_insn)` intra-procedurally.
+
+        Returns `(unique_func_targets, has_open_non_func_leaves)`.
+        """
+        tmop = get_call_target_mop(call_insn)
+        if (
+            self._resolving_icall_depth > 0
+            or tmop is None
+            or tmop.t == ida_hexrays.mop_z
+        ):
+            return ([], True)
+
+        iea = _insn_ea(call_insn) or _insn_ea(top_insn)
+        pline, pcode = cf.get_pseudocode_for_ea(iea)
+        anchor = AnchorPoint(
+            cached_func=cf,
+            blk=blk,
+            top_insn=top_insn,
+            insn_ea=iea,
+            pseudocode_line=pline,
+            pseudocode=pcode,
+            location_desc="icall_target",
+            initial_mop=tmop,
+            step_before_top=True,
+            metadata={"allow_addrof_deref": False},
+        )
+        sub_graph = TraceGraph()
+        saved_cfg = self.config
+        self._resolving_icall_depth += 1
+        try:
+            self.config = TraceConfig(
+                max_nodes=32,
+                max_steps=160,
+                extract_guards=False,
+                include_constants=True,
+            )
+            self.trace_into_graph(anchors=[anchor], graph=sub_graph, node_budget=32)
+        except Exception:
+            return ([], True)
+        finally:
+            self._resolving_icall_depth -= 1
+            self.config = saved_cfg
+
+        targets: List[Tuple[int, str, bool]] = []
+        seen_eas: Set[int] = set()
+        has_open = bool(sub_graph.stats.get("truncated"))
+        for leaf in sub_graph.leaf_nodes():
+            fp_hex = leaf.metadata.get("func_ptr_ea")
+            if isinstance(fp_hex, str) and fp_hex.startswith("0x"):
+                fea = int(fp_hex, 16)
+                if fea not in seen_eas:
+                    seen_eas.add(fea)
+                    targets.append(
+                        (
+                            fea,
+                            str(leaf.metadata.get("func_ptr_name") or f"sub_{fea:x}"),
+                            bool(leaf.metadata.get("is_external", False)),
+                        )
+                    )
+            else:
+                # Ignore NULL constant in `cb = NULL; if (...) cb = fn;`? Still open/nullable,
+                # only non-NULL open leaves mean unknown target.
+                if (
+                    leaf.termination_reason == TerminationReason.CONSTANT
+                    and leaf.metadata.get("value") == 0
+                ):
+                    continue
+                has_open = True
+        return (targets, has_open)
+
     def _resolve_call_semantics(
-        self, call_insn: Any, bserial: int, alias: AliasIndex
-    ) -> Tuple[Optional[int], str, bool, bool, Optional[FunctionSummary]]:
-        """Return `(callee_ea, name, is_external, is_unresolved_icall, summary)`."""
+        self,
+        call_insn: Any,
+        bserial: int,
+        alias: AliasIndex,
+        cf: Optional[CachedFunction] = None,
+        blk: Optional[Any] = None,
+        top_insn: Optional[Any] = None,
+    ) -> Tuple[
+        Optional[int],
+        str,
+        bool,
+        bool,
+        Optional[FunctionSummary],
+        Optional[str],
+        List[Dict[str, Any]],
+    ]:
+        """Return `(callee_ea, name, is_ext, is_unres_icall, summary, res_kind, candidates)`."""
         if call_insn.opcode == ida_hexrays.m_icall:
-            addr = alias.resolve_pointer_mop(bserial, call_insn.l)
-            if (
-                addr is not None
-                and addr.base.kind == BaseKind.GLOBAL
-                and isinstance(addr.base.ident, int)
-                and addr.offset is not None
-            ):
-                slot_ea = addr.base.ident + addr.offset
-                static_tgt = self.ctx.try_resolve_static_icall_target(slot_ea)
-                if static_tgt is not None:
-                    rea, rname, is_ext = static_tgt
-                    return (rea, rname, is_ext, False, self.summaries.lookup(rname))
-            return (None, _safe_dstr(call_insn.l, "<icall>"), False, True, None)
+            tmop = get_call_target_mop(call_insn)
+            addr = alias.resolve_pointer_mop(bserial, tmop)
+            ro_tgt = self._try_resolve_rodata_icall(addr)
+            if ro_tgt is not None:
+                rea, rname, is_ext = ro_tgt
+                return (
+                    rea,
+                    rname,
+                    is_ext,
+                    False,
+                    self.summaries.lookup(rname),
+                    "rodata_slot",
+                    [],
+                )
+
+            candidates: List[Dict[str, Any]] = []
+            if cf is not None and blk is not None and top_insn is not None:
+                intra_tgts, has_open = self._try_intra_slice_icall(
+                    cf, blk, top_insn, call_insn
+                )
+                if len(intra_tgts) == 1 and not has_open:
+                    rea, rname, is_ext = intra_tgts[0]
+                    return (
+                        rea,
+                        rname,
+                        is_ext,
+                        False,
+                        self.summaries.lookup(rname),
+                        "intra_slice",
+                        [],
+                    )
+                for tea, tname, t_ext in intra_tgts:
+                    candidates.append(
+                        {"ea": hex(tea), "name": tname, "is_external": t_ext}
+                    )
+
+            return (
+                None,
+                _safe_dstr(tmop, "<icall>"),
+                False,
+                True,
+                None,
+                None,
+                candidates,
+            )
 
         rea, rname, is_ext = describe_callee_mop(call_insn, self.ctx)
         summary = self.summaries.lookup(rname)
-        return (rea, rname, is_ext, False, summary)
+        return (rea, rname, is_ext, False, summary, None, [])
 
     def _handle_call_return_def(
         self,
@@ -1473,8 +1875,16 @@ class IntraBackwardTracer:
     ) -> None:
         iea = _insn_ea(call_insn) or _insn_ea(top_insn)
         pline, pcode = cf.get_pseudocode_for_ea(iea)
-        rea, rname, is_ext, is_icall_unres, summary = self._resolve_call_semantics(
-            call_insn, bserial, alias
+        (
+            rea,
+            rname,
+            is_ext,
+            is_icall_unres,
+            summary,
+            icall_res_kind,
+            icall_cands,
+        ) = self._resolve_call_semantics(
+            call_insn, bserial, alias, cf=cf, blk=blk, top_insn=top_insn
         )
         args = list(call_insn.d.f.args) if (call_insn.d and call_insn.d.f) else []
         loc = target.describe() if target is not None else f"{rname}()"
@@ -1485,6 +1895,10 @@ class IntraBackwardTracer:
             "call_kind": "ret",
             "args": [_safe_dstr(a) for a in args],
         }
+        if icall_res_kind:
+            meta["icall_resolution"] = icall_res_kind
+        if icall_cands:
+            meta["static_candidates"] = icall_cands
 
         if is_icall_unres:
             leaf = graph.add_node(
@@ -1635,8 +2049,16 @@ class IntraBackwardTracer:
 
         iea = _insn_ea(call_insn) or _insn_ea(top_insn)
         pline, pcode = cf.get_pseudocode_for_ea(iea)
-        rea, rname, is_ext, is_icall_unres, summary = self._resolve_call_semantics(
-            call_insn, bserial, alias
+        (
+            rea,
+            rname,
+            is_ext,
+            is_icall_unres,
+            summary,
+            icall_res_kind,
+            icall_cands,
+        ) = self._resolve_call_semantics(
+            call_insn, bserial, alias, cf=cf, blk=blk, top_insn=top_insn
         )
         out_offset: Optional[int] = 0
         out_size = int(getattr(target, "size", 0) or 0)
@@ -1657,6 +2079,10 @@ class IntraBackwardTracer:
             "out_size": out_size,
             "args": [_safe_dstr(a) for a in args],
         }
+        if icall_res_kind:
+            meta["icall_resolution"] = icall_res_kind
+        if icall_cands:
+            meta["static_candidates"] = icall_cands
 
         if summary is not None:
             rule_map: Dict[int, OutParamRule] = {
@@ -2025,7 +2451,7 @@ class IntraBackwardTracer:
         if isinstance(target, MlistTarget) and target.lvar_idx is not None:
             if 0 <= target.lvar_idx < len(cf.lvars):
                 lv = cf.lvars[target.lvar_idx]
-                if lv.is_arg_var():
+                if compat.is_arg_lvar(lv):
                     param_idx = target.lvar_idx
                     param_name = str(lv.name or f"a{param_idx}")
         elif (
@@ -2034,7 +2460,7 @@ class IntraBackwardTracer:
             and isinstance(target.base.ident, int)
         ):
             idx = target.base.ident
-            if 0 <= idx < len(cf.lvars) and cf.lvars[idx].is_arg_var():
+            if 0 <= idx < len(cf.lvars) and compat.is_arg_lvar(cf.lvars[idx]):
                 param_idx = idx
                 param_name = str(cf.lvars[idx].name or f"a{idx}")
                 is_mem_deref = True
@@ -2045,7 +2471,9 @@ class IntraBackwardTracer:
         if param_idx is not None:
             # Compute ordinal argument index among arg lvars.
             arg_ord = sum(
-                1 for i, lv in enumerate(cf.lvars) if i < param_idx and lv.is_arg_var()
+                1
+                for i, lv in enumerate(cf.lvars)
+                if i < param_idx and compat.is_arg_lvar(lv)
             )
             leaf = graph.add_node(
                 kind=NodeKind.PARAM,

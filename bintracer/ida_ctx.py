@@ -65,6 +65,24 @@ class DecompileCache:
     def __init__(self, max_size: int = 128) -> None:
         self.max_size = max(1, int(max_size))
         self._cache: "OrderedDict[int, CachedFunction]" = OrderedDict()
+        self._table_index: Any = None
+        self._callback_index: Any = None
+
+    def get_table_index(self) -> Any:
+        if self._table_index is None:
+            from bintracer.core.icall import FunctionTableIndex
+
+            self._table_index = FunctionTableIndex(self)
+        return self._table_index
+
+    def get_callback_index(self) -> Any:
+        if self._callback_index is None:
+            from bintracer.core.icall import CallbackIndex
+
+            self._callback_index = CallbackIndex(
+                ctx=self, table_index=self.get_table_index()
+            )
+        return self._callback_index
 
     def get(self, func_ea_or_name: Union[int, str]) -> CachedFunction:
         compat.require_ida()
@@ -103,6 +121,8 @@ class DecompileCache:
 
     def clear(self) -> None:
         self._cache.clear()
+        self._table_index = None
+        self._callback_index = None
 
     @staticmethod
     def _build_ea_line_maps(

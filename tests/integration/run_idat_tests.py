@@ -22,7 +22,7 @@ CLI_SCRIPT = REPO_ROOT / "bintracer" / "runtime" / "idat_cli.py"
 def find_idat(explicit: Optional[str]) -> str:
     if explicit:
         return explicit
-    for candidate in ("idat", "idat64"):
+    for candidate in ("idat64", "idat"):
         found = shutil.which(candidate)
         if found:
             return found

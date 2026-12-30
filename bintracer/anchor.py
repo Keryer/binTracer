@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from bintracer import compat
 from bintracer.compat import BADADDR, IN_IDA, ida_hexrays, ida_idaapi, ida_name
-from bintracer.core.alias import AddressExpr, AliasIndex
+from bintracer.core.alias import AddressExpr, AliasIndex, _signed_const
 from bintracer.core.state import (
     BaseExpr,
     BaseKind,
@@ -86,13 +86,27 @@ def find_calls_in_insn(insn: Any) -> List[Any]:
     return found
 
 
+def get_call_target_mop(call_insn: Any) -> Any:
+    """Return the callee/target `mop_t` (`r` for `m_icall`, `l` for `m_call`)."""
+    if call_insn is None:
+        return None
+    if (
+        IN_IDA
+        and call_insn.opcode == ida_hexrays.m_icall
+        and call_insn.r is not None
+        and call_insn.r.t != ida_hexrays.mop_z
+    ):
+        return call_insn.r
+    return call_insn.l
+
+
 def describe_callee_mop(
     call_insn: Any, ctx: DecompileCache
 ) -> Tuple[Optional[int], str, bool]:
     """Return `(resolved_ea, name, is_external)` for a call instruction."""
     if call_insn is None:
         return (None, "", False)
-    callee_mop = call_insn.l
+    callee_mop = get_call_target_mop(call_insn)
     if callee_mop is None:
         return (None, "", False)
     if callee_mop.t == ida_hexrays.mop_v:
@@ -166,6 +180,8 @@ def resolve_anchor(
 
     if kind == "call_arg":
         return [_resolve_call_arg(query, cf, ctx)]
+    if kind == "call_target":
+        return [_resolve_call_target(query, cf, ctx)]
     if kind == "var":
         return [_resolve_var(query, cf)]
     if kind == "return":
@@ -198,6 +214,22 @@ def _resolve_call_arg(
                 norm_actual = normalize_symbol_name(cname)
                 if cname == callee_filter or (norm_target and norm_actual == norm_target):
                     matches.append((blk, top_insn, cinsn, resolved_ea, cname))
+
+    if not matches and call_ea is not None and callee_filter is None:
+        best_dist = 0x19
+        best_item: Optional[Tuple[Any, Any, Any, Optional[int], str]] = None
+        for blk, top_insn in _iter_blocks_and_insns(cf.mba):
+            for cinsn in find_calls_in_insn(top_insn):
+                cea = int(cinsn.ea) if cinsn.ea != BADADDR else int(top_insn.ea)
+                if cea == BADADDR:
+                    continue
+                dist = abs(cea - call_ea)
+                if dist < best_dist:
+                    best_dist = dist
+                    resolved_ea, cname, _is_ext = describe_callee_mop(cinsn, ctx)
+                    best_item = (blk, top_insn, cinsn, resolved_ea, cname)
+        if best_item is not None:
+            matches.append(best_item)
 
     if not matches:
         raise ValueError(
@@ -294,6 +326,274 @@ def _resolve_call_arg(
     )
 
 
+def _resolve_call_target(
+    query: Dict[str, Any], cf: CachedFunction, ctx: DecompileCache
+) -> AnchorPoint:
+    """Resolve the function-pointer target expression `call_insn.l` of a call."""
+    call_ea = parse_ea(query.get("call_ea"))
+    occurrence = int(query.get("occurrence", 0))
+    include_direct = bool(query.get("include_direct", False))
+
+    matches: List[Tuple[Any, Any, Any]] = []
+    for blk, top_insn in _iter_blocks_and_insns(cf.mba):
+        for cinsn in find_calls_in_insn(top_insn):
+            if not include_direct and cinsn.opcode != ida_hexrays.m_icall:
+                if call_ea is None:
+                    continue
+            cea = int(cinsn.ea) if cinsn.ea != BADADDR else int(top_insn.ea)
+            if call_ea is not None:
+                if cea == call_ea or int(top_insn.ea) == call_ea:
+                    if cinsn.opcode == ida_hexrays.m_icall or include_direct:
+                        matches.append((blk, top_insn, cinsn))
+            else:
+                matches.append((blk, top_insn, cinsn))
+
+    if not matches and call_ea is not None:
+        best_dist = 0x19
+        best_match: Optional[Tuple[Any, Any, Any]] = None
+        for blk, top_insn in _iter_blocks_and_insns(cf.mba):
+            for cinsn in find_calls_in_insn(top_insn):
+                if not include_direct and cinsn.opcode != ida_hexrays.m_icall:
+                    continue
+                cea = int(cinsn.ea) if cinsn.ea != BADADDR else int(top_insn.ea)
+                if cea == BADADDR:
+                    continue
+                dist = abs(cea - call_ea)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_match = (blk, top_insn, cinsn)
+        if best_match is not None:
+            matches.append(best_match)
+
+    if not matches:
+        raise ValueError(
+            f"No matching indirect call found in {cf.func_name} for query {query!r}"
+        )
+    if occurrence < 0 or occurrence >= len(matches):
+        raise IndexError(
+            f"Indirect call occurrence {occurrence} out of range (found {len(matches)})"
+        )
+
+    blk, top_insn, call_insn = matches[occurrence]
+    target_mop = get_call_target_mop(call_insn)
+    if target_mop is None or target_mop.t == ida_hexrays.mop_z:
+        raise RuntimeError("Matched call instruction has empty target operand.")
+
+    ea = int(call_insn.ea) if call_insn.ea != BADADDR else int(top_insn.ea)
+    if bool(query.get("peel_outer_load", False)):
+        return _peel_outer_icall_table_load(
+            cf=cf,
+            blk=blk,
+            top_insn=top_insn,
+            call_insn=call_insn,
+            call_ea=ea,
+        )
+
+    line_no, code = cf.get_pseudocode_for_ea(ea)
+    try:
+        target_desc = str(target_mop.dstr())
+    except Exception:
+        target_desc = "<icall_target>"
+
+    return AnchorPoint(
+        cached_func=cf,
+        blk=blk,
+        top_insn=top_insn,
+        insn_ea=ea if ea != BADADDR else None,
+        pseudocode_line=line_no,
+        pseudocode=code,
+        location_desc=f"icall_target({target_desc})",
+        initial_mop=target_mop,
+        step_before_top=True,
+        metadata={
+            "call_ea": hex(ea) if ea != BADADDR else None,
+            "target_expr": target_desc,
+            "allow_addrof_deref": False,
+        },
+    )
+
+
+def _same_storage_mop(m1: Any, m2: Any) -> bool:
+    if m1 is None or m2 is None or m1.t != m2.t:
+        return False
+    if m1.t == ida_hexrays.mop_l:
+        return int(m1.l.idx) == int(m2.l.idx) and int(m1.l.off) == int(m2.l.off)
+    if m1.t == ida_hexrays.mop_r:
+        return int(m1.r) == int(m2.r)
+    return False
+
+
+def _peel_const_offset_mop(
+    blk_insns_before: List[Any], ptr_mop: Any
+) -> Tuple[Any, int, Optional[Any]]:
+    """Split `ptr_mop` into `(base_mop, slot_offset, optional_def_insn)`."""
+    if (
+        ptr_mop.t == ida_hexrays.mop_d
+        and ptr_mop.d is not None
+        and ptr_mop.d.opcode in (ida_hexrays.m_add, ida_hexrays.m_sub)
+    ):
+        sub = ptr_mop.d
+        is_sub = sub.opcode == ida_hexrays.m_sub
+        if sub.r is not None and sub.r.t == ida_hexrays.mop_n:
+            delta = _signed_const(
+                int(sub.r.nnn.value), int(getattr(sub.r, "size", 0) or 0)
+            )
+            return (sub.l, -delta if is_sub else delta, None)
+        if not is_sub and sub.l is not None and sub.l.t == ida_hexrays.mop_n:
+            delta = _signed_const(
+                int(sub.l.nnn.value), int(getattr(sub.l, "size", 0) or 0)
+            )
+            return (sub.r, delta, None)
+
+    if ptr_mop.t in (ida_hexrays.mop_l, ida_hexrays.mop_r):
+        for prev in reversed(blk_insns_before):
+            if not _same_storage_mop(prev.d, ptr_mop):
+                continue
+            if prev.opcode in (ida_hexrays.m_add, ida_hexrays.m_sub):
+                is_sub = prev.opcode == ida_hexrays.m_sub
+                if prev.r is not None and prev.r.t == ida_hexrays.mop_n:
+                    delta = _signed_const(
+                        int(prev.r.nnn.value),
+                        int(getattr(prev.r, "size", 0) or 0),
+                    )
+                    return (prev.l, -delta if is_sub else delta, prev)
+                if not is_sub and prev.l is not None and prev.l.t == ida_hexrays.mop_n:
+                    delta = _signed_const(
+                        int(prev.l.nnn.value),
+                        int(getattr(prev.l, "size", 0) or 0),
+                    )
+                    return (prev.r, delta, prev)
+            break
+    return (ptr_mop, 0, None)
+
+
+def _infer_table_udt_hint(
+    cf: CachedFunction, blk_insns_before: List[Any], base_mop: Any
+) -> str:
+    """Infer struct/class UDT name for `base_mop` (e.g. `DeviceOps` or `Device`)."""
+    if base_mop is None:
+        return ""
+    if base_mop.t == ida_hexrays.mop_l:
+        idx = int(base_mop.l.idx)
+        if 0 <= idx < len(cf.lvars):
+            try:
+                udt = compat.get_udt_type_name(cf.lvars[idx].type())
+                if udt:
+                    return udt
+            except Exception:
+                pass
+    # If `base_mop` was loaded from `*(obj + ops_off)`, check `obj`'s member type or `obj` UDT.
+    ldx_ptr = None
+    if (
+        base_mop.t == ida_hexrays.mop_d
+        and base_mop.d is not None
+        and base_mop.d.opcode == ida_hexrays.m_ldx
+    ):
+        ldx_ptr = base_mop.d.r
+    elif base_mop.t in (ida_hexrays.mop_l, ida_hexrays.mop_r):
+        for prev in reversed(blk_insns_before):
+            if _same_storage_mop(prev.d, base_mop):
+                if prev.opcode == ida_hexrays.m_ldx:
+                    ldx_ptr = prev.r
+                break
+    if ldx_ptr is not None:
+        inner_base, inner_off, _ = _peel_const_offset_mop(blk_insns_before, ldx_ptr)
+        if inner_base is not None and inner_base.t == ida_hexrays.mop_l:
+            oidx = int(inner_base.l.idx)
+            if 0 <= oidx < len(cf.lvars):
+                try:
+                    otif = cf.lvars[oidx].type()
+                    mem = compat.get_struct_member_by_offset(otif, max(0, inner_off))
+                    if mem is not None:
+                        _mname, mtif, _ioff = mem
+                        mudt = compat.get_udt_type_name(mtif)
+                        if mudt:
+                            return mudt
+                    return compat.get_udt_type_name(otif)
+                except Exception:
+                    pass
+    return ""
+
+
+def _peel_outer_icall_table_load(
+    cf: CachedFunction,
+    blk: Any,
+    top_insn: Any,
+    call_insn: Any,
+    call_ea: int,
+) -> AnchorPoint:
+    """Peel outer `*(table_ptr + slot_offset)` load of a two-level vtable/ops icall."""
+    insns: List[Any] = []
+    cur = blk.head
+    top_pos = -1
+    while cur is not None:
+        if cur is top_insn:
+            top_pos = len(insns)
+        insns.append(cur)
+        cur = cur.next
+    if top_pos < 0:
+        top_pos = len(insns) - 1
+
+    target_mop = get_call_target_mop(call_insn)
+    outer_ldx_ptr = None
+    anchor_insn = top_insn
+    anchor_pos = top_pos
+
+    if (
+        target_mop.t == ida_hexrays.mop_d
+        and target_mop.d is not None
+        and target_mop.d.opcode == ida_hexrays.m_ldx
+    ):
+        outer_ldx_ptr = target_mop.d.r
+    elif target_mop.t in (ida_hexrays.mop_l, ida_hexrays.mop_r):
+        for idx in range(top_pos - 1, -1, -1):
+            cand = insns[idx]
+            if _same_storage_mop(cand.d, target_mop):
+                if cand.opcode == ida_hexrays.m_ldx:
+                    outer_ldx_ptr = cand.r
+                    anchor_insn = cand
+                    anchor_pos = idx
+                break
+
+    if outer_ldx_ptr is None:
+        raise ValueError("Indirect call target has no outer memory load to peel.")
+
+    before_anchor = insns[:anchor_pos]
+    base_mop, slot_off, add_def = _peel_const_offset_mop(before_anchor, outer_ldx_ptr)
+    if add_def is not None:
+        anchor_insn = add_def
+        for idx, cand in enumerate(before_anchor):
+            if cand is add_def:
+                before_anchor = insns[:idx]
+                break
+
+    udt_hint = _infer_table_udt_hint(cf, before_anchor, base_mop)
+    aea = int(anchor_insn.ea) if anchor_insn.ea != BADADDR else call_ea
+    line_no, code = cf.get_pseudocode_for_ea(aea)
+    try:
+        bdesc = str(base_mop.dstr())
+    except Exception:
+        bdesc = "table_ptr"
+
+    return AnchorPoint(
+        cached_func=cf,
+        blk=blk,
+        top_insn=anchor_insn,
+        insn_ea=aea if aea != BADADDR else None,
+        pseudocode_line=line_no,
+        pseudocode=code,
+        location_desc=f"table_ptr({bdesc})+0x{slot_off:x}",
+        initial_mop=base_mop,
+        step_before_top=True,
+        metadata={
+            "call_ea": hex(call_ea) if call_ea != BADADDR else None,
+            "slot_offset": int(slot_off),
+            "udt_hint": udt_hint,
+            "allow_addrof_deref": False,
+        },
+    )
+
+
 def _resolve_var(query: Dict[str, Any], cf: CachedFunction) -> AnchorPoint:
     var_name = query.get("var_name")
     var_idx_raw = query.get("var_idx")
@@ -368,17 +668,81 @@ def _resolve_var(query: Dict[str, Any], cf: CachedFunction) -> AnchorPoint:
     )
 
 
+def _find_function_exit_insns(mba: Any) -> List[Tuple[Any, Any, bool]]:
+    """Return `(blk, exit_insn, is_explicit_mret)` for all function return blocks.
+
+    At `MMAT_LVARS`, Hex-Rays lowers `return` into predecessors of the empty
+    STOP block (`succset` empty) writing to `mba.retvaridx` (`result` lvar).
+    """
+    pairs = _iter_blocks_and_insns(mba)
+    explicit_rets = [(b, i, True) for b, i in pairs if i.opcode == ida_hexrays.m_ret]
+    if explicit_rets:
+        return explicit_rets
+
+    exits: List[Tuple[Any, Any, bool]] = []
+    seen_blks: set = set()
+    qty = int(mba.qty)
+    for bidx in range(qty):
+        blk = mba.get_mblock(bidx)
+        if blk is None:
+            continue
+        succs = list(blk.succset)
+        if succs:
+            continue
+        if blk.head is not None:
+            tail = blk.tail if getattr(blk, "tail", None) is not None else blk.head
+            while getattr(tail, "next", None) is not None:
+                tail = tail.next
+            if int(blk.serial) not in seen_blks:
+                seen_blks.add(int(blk.serial))
+                exits.append((blk, tail, False))
+        else:
+            for pserial in blk.predset:
+                pblk = mba.get_mblock(int(pserial))
+                if pblk is None or pblk.head is None:
+                    continue
+                if int(pblk.serial) in seen_blks:
+                    continue
+                tail = (
+                    pblk.tail
+                    if getattr(pblk, "tail", None) is not None
+                    else pblk.head
+                )
+                while getattr(tail, "next", None) is not None:
+                    tail = tail.next
+                seen_blks.add(int(pblk.serial))
+                exits.append((pblk, tail, False))
+
+    if not exits and pairs:
+        exits.append((pairs[-1][0], pairs[-1][1], False))
+    return exits
+
+
 def _resolve_return(cf: CachedFunction) -> List[AnchorPoint]:
+    ret_target: Optional[MlistTarget] = None
+    ret_idx = int(getattr(cf.mba, "retvaridx", -1))
+    if ret_idx < 0:
+        for idx, lv in enumerate(cf.lvars):
+            if compat.is_result_lvar(lv):
+                ret_idx = idx
+                break
+    if 0 <= ret_idx < len(cf.lvars):
+        ret_target = MlistTarget.from_lvar(cf.mba, ret_idx)
+
+    if ret_target is None and getattr(cf.mba, "retregs", None) is not None:
+        ml_reg = compat.clone_mlist(cf.mba.retregs)
+        if not ml_reg.empty():
+            ret_target = MlistTarget(mlist=ml_reg, label="ret")
+
     anchors: List[AnchorPoint] = []
-    for blk, top_insn in _iter_blocks_and_insns(cf.mba):
-        if top_insn.opcode != ida_hexrays.m_ret:
+    for blk, top_insn, is_mret in _find_function_exit_insns(cf.mba):
+        target = ret_target
+        if target is None and is_mret:
+            ml = blk.build_use_list(top_insn, ida_hexrays.MUST_ACCESS)
+            if not ml.empty():
+                target = MlistTarget(mlist=ml, label="ret")
+        if target is None:
             continue
-        ml = blk.build_use_list(top_insn, ida_hexrays.MUST_ACCESS)
-        if ml.empty() and getattr(cf.mba, "retregs", None) is not None:
-            ml = ida_hexrays.mlist_t(cf.mba.retregs)
-        if ml.empty():
-            continue
-        target = MlistTarget(mlist=ml, label="ret")
         ea = int(top_insn.ea) if top_insn.ea != BADADDR else None
         pline, pcode = cf.get_pseudocode_for_ea(ea)
         anchors.append(
@@ -391,7 +755,7 @@ def _resolve_return(cf: CachedFunction) -> List[AnchorPoint]:
                 pseudocode=pcode,
                 location_desc="return",
                 initial_target=target,
-                step_before_top=True,
+                step_before_top=is_mret,
             )
         )
     if not anchors:
@@ -410,7 +774,7 @@ def _resolve_out_param(
     field_size = int(query.get("field_size") or 0)
 
     arg_lvars = [
-        (idx, lv) for idx, lv in enumerate(cf.lvars) if lv.is_arg_var()
+        (idx, lv) for idx, lv in enumerate(cf.lvars) if compat.is_arg_lvar(lv)
     ]
     if arg_idx < 0 or arg_idx >= len(arg_lvars):
         raise ValueError(
@@ -428,15 +792,12 @@ def _resolve_out_param(
         size=field_size,
     )
 
-    pairs = _iter_blocks_and_insns(cf.mba)
-    exits = [(b, i) for b, i in pairs if i.opcode == ida_hexrays.m_ret]
-    if not exits and pairs:
-        exits = [pairs[-1]]
+    exits = _find_function_exit_insns(cf.mba)
     if not exits:
         raise RuntimeError(f"Function {cf.func_name} has no microcode instructions.")
 
     anchors: List[AnchorPoint] = []
-    for blk, top_insn in exits:
+    for blk, top_insn, is_mret in exits:
         ea = int(top_insn.ea) if top_insn.ea != BADADDR else None
         pline, pcode = cf.get_pseudocode_for_ea(ea)
         anchors.append(
@@ -449,7 +810,7 @@ def _resolve_out_param(
                 pseudocode=pcode,
                 location_desc=target.describe(),
                 initial_target=target,
-                step_before_top=top_insn.opcode == ida_hexrays.m_ret,
+                step_before_top=is_mret,
                 metadata={
                     "arg_idx": arg_idx,
                     "param_name": param_name,

@@ -19,6 +19,7 @@ try:
     import ida_segment
     import ida_typeinf
     import ida_xref
+    import idautils
     import idc
 
     IN_IDA = True
@@ -37,6 +38,7 @@ except ImportError:
     ida_segment = None  # type: ignore[assignment]
     ida_typeinf = None  # type: ignore[assignment]
     ida_xref = None  # type: ignore[assignment]
+    idautils = None  # type: ignore[assignment]
     idc = None  # type: ignore[assignment]
     IN_IDA = False
 
@@ -89,14 +91,130 @@ def init_hexrays() -> bool:
         return False
 
 
-def is_readonly_ea(ea: int) -> bool:
-    """Return True if `ea` lies in a loaded non-writable segment."""
-    if not IN_IDA:
+def is_arg_lvar(lv: Any) -> bool:
+    """Return True if `lvar_t` is a function argument across IDA 8.x (bool prop) and 9.x."""
+    if lv is None:
         return False
-    seg = ida_segment.getseg(ea)
+    val = getattr(lv, "is_arg_var", False)
+    return bool(val() if callable(val) else val)
+
+
+def is_stk_lvar(lv: Any) -> bool:
+    """Return True if `lvar_t` resides on stack across IDA 8.x and 9.x."""
+    if lv is None:
+        return False
+    val = getattr(lv, "is_stk_var", False)
+    return bool(val() if callable(val) else val)
+
+
+def is_result_lvar(lv: Any) -> bool:
+    """Return True if `lvar_t` is the Hex-Rays return value variable (`result`)."""
+    if lv is None:
+        return False
+    val = getattr(lv, "is_result_var", False)
+    return bool(val() if callable(val) else val)
+
+
+def clone_mlist(src: Any) -> Any:
+    """Clone an `ida_hexrays.mlist_t` without relying on IDA 9-only copy ctor."""
+    require_ida()
+    ml = ida_hexrays.mlist_t()
+    if src is not None:
+        ml.add(src)
+    return ml
+
+
+def _iter_xrefs_to(target_ea: int) -> List[Tuple[int, int, bool]]:
+    """Return `(frm_ea, xref_type, is_code)` for all incoming xrefs to `target_ea`."""
+    if not IN_IDA or target_ea is None or target_ea == BADADDR:
+        return []
+    out: List[Tuple[int, int, bool]] = []
+    if idautils is not None and hasattr(idautils, "XrefsTo"):
+        try:
+            for xr in idautils.XrefsTo(int(target_ea), 0):
+                out.append(
+                    (
+                        int(xr.frm),
+                        int(xr.type),
+                        bool(getattr(xr, "iscode", False)),
+                    )
+                )
+            return out
+        except Exception:
+            out.clear()
+    if ida_xref is not None and hasattr(ida_xref, "xrefblk_t"):
+        try:
+            xb = ida_xref.xrefblk_t()
+            ok = xb.first_to(int(target_ea), 0)
+            while ok:
+                out.append(
+                    (
+                        int(xb.frm),
+                        int(xb.type),
+                        bool(getattr(xb, "iscode", False)),
+                    )
+                )
+                ok = xb.next_to()
+        except Exception:
+            pass
+    return out
+
+
+def is_readonly_ea(ea: int) -> bool:
+    """Return True if `ea` lies in a loaded non-writable (or RELRO) segment."""
+    if not IN_IDA or ea is None or ea == BADADDR:
+        return False
+    seg = ida_segment.getseg(int(ea))
     if seg is None:
         return False
-    return not bool(seg.perm & ida_segment.SEGPERM_WRITE)
+    if not bool(seg.perm & ida_segment.SEGPERM_WRITE):
+        return True
+    try:
+        sname = str(ida_segment.get_segm_name(seg) or "").lower()
+    except Exception:
+        sname = ""
+    return "rel.ro" in sname or sname in (
+        ".rodata",
+        ".rdata",
+        "__const",
+        ".const",
+    )
+
+
+def is_executable_ea(ea: int) -> bool:
+    """Return True if `ea` lies in an executable code segment."""
+    if not IN_IDA or ea is None or ea == BADADDR:
+        return False
+    seg = ida_segment.getseg(int(ea))
+    if seg is None:
+        return False
+    return bool(seg.perm & ida_segment.SEGPERM_EXEC)
+
+
+def resolve_code_ptr_ea(ea: int) -> Optional[int]:
+    """Return normalized target `ea` if `ea` points to a function entry or extern import."""
+    if not IN_IDA or ea is None or ea == BADADDR:
+        return None
+    ea_int = int(ea)
+    if ea_int <= 0:
+        return None
+    try:
+        func = ida_funcs.get_func(ea_int)
+        if func is not None:
+            return ea_int if int(func.start_ea) == ea_int else None
+        seg = ida_segment.getseg(ea_int)
+        if seg is None:
+            return None
+        seg_xtrn = getattr(ida_segment, "SEG_XTRN", -1)
+        if getattr(seg, "type", 0) == seg_xtrn:
+            return ea_int if bool(get_name_safe(ea_int)) else None
+        if bool(seg.perm & ida_segment.SEGPERM_EXEC) and bool(get_name_safe(ea_int)):
+            flags = ida_bytes.get_full_flags(ea_int)
+            if ida_bytes.is_code(flags):
+                return ea_int
+    except Exception:
+        return None
+    return None
 
 
 def read_uint(ea: int, size: int) -> Optional[int]:
@@ -152,6 +270,27 @@ def read_cstring(ea: int, max_len: int = 128) -> Optional[str]:
     if not chars:
         return None
     return bytes(chars).decode("utf-8", errors="replace")
+
+
+def get_udt_type_name(tif: Any) -> str:
+    """Return stripped struct/class UDT name for `tif` (unwrapping pointers)."""
+    if not IN_IDA or tif is None:
+        return ""
+    try:
+        cur_tif = ida_typeinf.tinfo_t(tif)
+        hops = 0
+        while cur_tif.is_ptr() and hops < 4:
+            cur_tif = cur_tif.get_pointed_object()
+            hops += 1
+        if not cur_tif or not cur_tif.is_udt():
+            return ""
+        raw = str(cur_tif.get_type_name() or cur_tif.dstr() or "").strip()
+        for prefix in ("const ", "volatile ", "struct ", "class ", "union "):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix) :].strip()
+        return raw
+    except Exception:
+        return ""
 
 
 def get_struct_member_by_offset(
@@ -280,19 +419,8 @@ def get_code_callers(
             return
         visited_targets.add(target_ea)
 
-        try:
-            xrefs = list(ida_xref.XrefsTo(target_ea, 0))
-        except Exception:
-            xrefs = []
-
         seen_frm: Set[int] = set()
-        for xr in xrefs:
-            try:
-                frm = int(xr.frm)
-                xtype = int(xr.type)
-                is_code = bool(getattr(xr, "iscode", True))
-            except Exception:
-                continue
+        for frm, xtype, is_code in _iter_xrefs_to(target_ea):
             if not is_code or frm == BADADDR or frm in seen_frm:
                 continue
             caller_func = ida_funcs.get_func(frm)
@@ -324,25 +452,107 @@ def get_data_xref_funcs(global_ea: int) -> List[Tuple[int, bool]]:
     dr_r = getattr(ida_xref, "dr_R", 3)
 
     by_func: Dict[int, bool] = {}
-    try:
-        for xr in ida_xref.XrefsTo(int(global_ea), 0):
-            try:
-                frm = int(xr.frm)
-                xtype = int(xr.type)
-                is_code = bool(getattr(xr, "iscode", False))
-            except Exception:
-                continue
-            if is_code or frm == BADADDR:
-                continue
-            if xtype not in (dr_w, dr_o, dr_r):
-                continue
-            func = ida_funcs.get_func(frm)
-            if func is None:
-                continue
-            fea = int(func.start_ea)
-            likely_write = xtype in (dr_w, dr_o)
-            by_func[fea] = by_func.get(fea, False) or likely_write
-    except Exception:
-        pass
+    for frm, xtype, is_code in _iter_xrefs_to(int(global_ea)):
+        if is_code or frm == BADADDR:
+            continue
+        if xtype not in (dr_w, dr_o, dr_r):
+            continue
+        func = ida_funcs.get_func(frm)
+        if func is None:
+            continue
+        fea = int(func.start_ea)
+        likely_write = xtype in (dr_w, dr_o)
+        by_func[fea] = by_func.get(fea, False) or likely_write
 
     return sorted(by_func.items(), key=lambda item: (not item[1], item[0]))
+
+
+def iter_readonly_data_segments() -> List[Tuple[int, int, str]]:
+    """Return `(start_ea, end_ea, seg_name)` for non-executable read-only/RELRO segments."""
+    if not IN_IDA:
+        return []
+    out: List[Tuple[int, int, str]] = []
+    seg_xtrn = getattr(ida_segment, "SEG_XTRN", -1)
+    seg_bss = getattr(ida_segment, "SEG_BSS", -1)
+    try:
+        qty = int(ida_segment.get_segm_qty())
+    except Exception:
+        qty = 0
+    for i in range(qty):
+        seg = ida_segment.getnseg(i)
+        if seg is None:
+            continue
+        stype = getattr(seg, "type", 0)
+        if stype in (seg_xtrn, seg_bss):
+            continue
+        if bool(seg.perm & ida_segment.SEGPERM_EXEC):
+            continue
+        start_ea = int(seg.start_ea)
+        end_ea = int(seg.end_ea)
+        if end_ea <= start_ea or not is_readonly_ea(start_ea):
+            continue
+        try:
+            sname = str(ida_segment.get_segm_name(seg) or "")
+        except Exception:
+            sname = ""
+        out.append((start_ea, end_ea, sname))
+    return out
+
+
+def get_table_scan_end(table_ea: int, max_entries: int = 64) -> int:
+    """Return upper address bound `[table_ea, end_ea)` up to next symbol or segment end."""
+    if not IN_IDA or table_ea is None or table_ea == BADADDR:
+        return int(table_ea or 0)
+    base = int(table_ea)
+    seg = ida_segment.getseg(base)
+    if seg is None:
+        return base
+    ptr_sz = get_ptr_size()
+    hard_end = min(int(seg.end_ea), base + max(1, int(max_entries)) * ptr_sz)
+    cur = base + ptr_sz
+    while cur < hard_end:
+        if get_name_safe(cur):
+            return cur
+        cur += ptr_sz
+    return hard_end
+
+
+def get_all_xrefs_to(
+    target_ea: int,
+) -> List[Tuple[int, Optional[int], int, bool]]:
+    """Return `(frm_ea, containing_func_ea, xref_type, is_code)` for incoming xrefs."""
+    if not IN_IDA or target_ea is None or target_ea == BADADDR:
+        return []
+    out: List[Tuple[int, Optional[int], int, bool]] = []
+    for frm, xtype, is_code in _iter_xrefs_to(int(target_ea)):
+        if frm == BADADDR:
+            continue
+        try:
+            f = ida_funcs.get_func(frm)
+            fea = int(f.start_ea) if f is not None else None
+            out.append((frm, fea, xtype, is_code))
+        except Exception:
+            continue
+    return out
+
+
+def iter_internal_func_eas() -> List[int]:
+    """Return sorted start EAs of all non-extern functions in the IDB."""
+    if not IN_IDA:
+        return []
+    seg_xtrn = getattr(ida_segment, "SEG_XTRN", -1)
+    eas: List[int] = []
+    try:
+        qty = int(ida_funcs.get_func_qty())
+    except Exception:
+        qty = 0
+    for i in range(qty):
+        f = ida_funcs.getn_func(i)
+        if f is None:
+            continue
+        fea = int(f.start_ea)
+        seg = ida_segment.getseg(fea)
+        if seg is not None and getattr(seg, "type", 0) == seg_xtrn:
+            continue
+        eas.append(fea)
+    return sorted(set(eas))
