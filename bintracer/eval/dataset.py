@@ -95,7 +95,12 @@ class EvalSample:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def func_display(self) -> str:
-        return self.func or self.func_ea or "<unknown>"
+        if self.func:
+            return self.func
+        meta_name = self.metadata.get("function_name")
+        if meta_name and self.func_ea:
+            return f"{meta_name}@{self.func_ea}"
+        return self.func_ea or "<unknown>"
 
     def func_query_arg(self) -> Optional[str]:
         return self.func if self.func else self.func_ea
@@ -115,6 +120,96 @@ class EvalSample:
             "arch": self.arch,
             "metadata": dict(self.metadata),
         }
+
+
+def _extract_cwe_string(raw: Any) -> str:
+    """Normalize plain or JSON-encoded CWE lists (e.g. blade CSV) to comma-joined IDs."""
+    if raw is None:
+        return ""
+    if isinstance(raw, list):
+        ids = [
+            str(item.get("id") if isinstance(item, dict) else item).strip()
+            for item in raw
+            if item
+        ]
+        return ",".join(x for x in ids if x)
+    text = str(raw).strip()
+    if not text or text == "[]":
+        return ""
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return _extract_cwe_string(parsed)
+        except json.JSONDecodeError:
+            pass
+    return text
+
+
+def _is_blade_function_index_row(record: Dict[str, Any]) -> bool:
+    required = ("project", "version_pair", "binary_path_old", "address_old", "label_status")
+    return all(k in record for k in required)
+
+
+def _blade_row_to_sample(
+    record: Dict[str, Any], idx: int, base_dir: Path
+) -> Optional[EvalSample]:
+    status = str(record.get("label_status") or "").strip().lower()
+    if status not in ("positive", "negative"):
+        return None
+    label = status == "positive"
+
+    project = str(record.get("project") or "").strip()
+    version_pair = str(record.get("version_pair") or "").strip()
+    rel_bin = str(record.get("binary_path_old") or "").strip()
+    if not project or not version_pair or not rel_bin:
+        return None
+
+    cand_open = base_dir / "data" / "open_source" / project / version_pair / rel_bin
+    cand_direct = base_dir / project / version_pair / rel_bin
+    resolved_bin = (cand_open if cand_open.exists() or not cand_direct.exists() else cand_direct).resolve()
+    binary_id = _make_binary_id(rel_bin, resolved_bin)
+
+    raw_ea = str(record.get("address_old") or "").strip()
+    if not raw_ea:
+        return None
+    if _HEX_EA_RE.match(raw_ea):
+        func_ea = raw_ea.lower()
+    elif raw_ea.isdigit():
+        func_ea = hex(int(raw_ea, 10))
+    else:
+        func_ea = raw_ea
+
+    fn_meta = str(record.get("function_name") or record.get("function_name_old") or "").strip()
+    opt_lvl = str(record.get("optimization_level") or "").strip()
+    cwe_str = _extract_cwe_string(record.get("cwe"))
+    sample_id = f"{binary_id}::{fn_meta or func_ea}@{func_ea}::{idx}"
+
+    metadata: Dict[str, Any] = {
+        "project": project,
+        "version_pair": version_pair,
+        "binary": str(record.get("binary") or "").strip(),
+        "optimization_level": opt_lvl,
+        "function_name": fn_meta,
+        "function_name_old": str(record.get("function_name_old") or "").strip(),
+        "source_location_old": str(record.get("source_location_old") or "").strip(),
+        "cve_ids": str(record.get("cve_ids") or "").strip(),
+    }
+
+    return EvalSample(
+        sample_id=sample_id,
+        binary_path=str(resolved_bin),
+        binary_id=binary_id,
+        func=None,
+        func_ea=func_ea,
+        label=label,
+        cwe=cwe_str,
+        category=None,
+        sink=None,
+        expected_source=None,
+        arch="",
+        metadata=metadata,
+    )
 
 
 def _record_to_sample(
@@ -195,7 +290,7 @@ def _record_to_sample(
         func=func_name,
         func_ea=func_ea,
         label=label,
-        cwe=str(raw_cwe).strip() if raw_cwe is not None else "",
+        cwe=_extract_cwe_string(raw_cwe),
         category=str(raw_cat).strip() if raw_cat is not None else None,
         sink=str(raw_sink).strip() if raw_sink is not None else None,
         expected_source=str(raw_src).strip() if raw_src is not None else None,
@@ -206,7 +301,7 @@ def _record_to_sample(
 
 def _read_raw_records(path: Path) -> List[Dict[str, Any]]:
     suffix = path.suffix.lower()
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
 
     if suffix in (".jsonl", ".ndjson"):
         records: List[Dict[str, Any]] = []
@@ -222,7 +317,7 @@ def _read_raw_records(path: Path) -> List[Dict[str, Any]]:
 
     if suffix in (".csv", ".tsv"):
         delim = "\t" if suffix == ".tsv" else ","
-        with path.open("r", encoding="utf-8", newline="") as fh:
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
             reader = csv.DictReader(fh, delimiter=delim)
             return [dict(row) for row in reader]
 
@@ -271,6 +366,13 @@ def load_dataset(
         raise FileNotFoundError(f"Dataset manifest not found: {path}")
     base_dir = Path(dataset_root).resolve() if dataset_root else path.parent
     raw_records = _read_raw_records(path)
+    if raw_records and _is_blade_function_index_row(raw_records[0]):
+        samples: List[EvalSample] = []
+        for idx, rec in enumerate(raw_records):
+            sample = _blade_row_to_sample(rec, idx, base_dir)
+            if sample is not None:
+                samples.append(sample)
+        return samples
     return [
         _record_to_sample(rec, idx, base_dir)
         for idx, rec in enumerate(raw_records)

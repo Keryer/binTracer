@@ -106,6 +106,35 @@ def test_load_dataset_json_jsonl_csv_and_aliases(tmp_path: Path) -> None:
     assert csv_samples[1].label is False
 
 
+def test_load_blade_function_index_csv_with_bom(tmp_path: Path) -> None:
+    ds_root = tmp_path / "dataset"
+    elf_path = ds_root / "data" / "open_source" / "curl" / "curl-7_50_3_vs_curl-7_51_0" / "old" / "stripped_O1" / "curl"
+    elf_path.parent.mkdir(parents=True)
+    elf_path.write_bytes(b"ELF")
+
+    csv_path = tmp_path / "function_index_O1.csv"
+    header = "project,version_pair,binary,optimization_level,binary_path_old,function_name,function_name_old,address_old,source_location_old,label_status,cve_ids,cwe\n"
+    rows = [
+        'curl,curl-7_50_3_vs_curl-7_51_0,curl,O1,old/stripped_O1/curl,parse_args,parse_args,0x1188a,src/a.c:1,unknown,[],[]\n',
+        'curl,curl-7_50_3_vs_curl-7_51_0,curl,O1,old/stripped_O1/curl,operate_do,operate_do,0x139F2,src/b.c:2,positive,[],"[{""id"":""CWE-120"",""name"":""Buffer Overflow""}]"\n',
+        'curl,curl-7_50_3_vs_curl-7_51_0,curl,O1,old/stripped_O1/curl,hard_fn,hard_fn,0x14000,src/c.c:3,hardening,[],[]\n',
+        'curl,curl-7_50_3_vs_curl-7_51_0,curl,O1,old/stripped_O1/curl,clean_fn,clean_fn,0x15000,src/d.c:4,negative,[],[]\n',
+    ]
+    csv_path.write_text("\ufeff" + header + "".join(rows), encoding="utf-8")
+
+    samples = load_dataset(str(csv_path), dataset_root=str(ds_root))
+    assert len(samples) == 2
+    assert samples[0].label is True
+    assert samples[0].func is None
+    assert samples[0].func_ea == "0x139f2"
+    assert samples[0].func_query_arg() == "0x139f2"
+    assert samples[0].func_display() == "operate_do@0x139f2"
+    assert samples[0].cwe == "CWE-120"
+    assert Path(samples[0].binary_path) == elf_path.resolve()
+    assert samples[1].label is False
+    assert samples[1].func_ea == "0x15000"
+
+
 def _mk_sample(sid: str, label: bool, func: str = "target_fn", cwe: str = "CWE-78") -> EvalSample:
     return EvalSample(
         sample_id=sid,
